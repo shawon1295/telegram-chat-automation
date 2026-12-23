@@ -1,41 +1,39 @@
-
 import { processCommand } from '../lib/command-engine.js';
-import { processIncomingMessage } from '../lib/rule-engine.js';
 
-// ==================================================
-// Telegram Chat Automation
-// Main Message Handler
-// Author: SHAWON
-// ==================================================
+import {
+    processAutomationCommand,
+    processCustomCommand
+} from '../lib/automation-command-engine.js';
+
+import {
+    processIncomingMessage
+} from '../lib/rule-engine.js';
 
 export default async function (message, ctx) {
-  if (!message?.chat?.id) {
-    return;
-  }
+    if (!message?.chat?.id) return;
 
-  try {
-    // Ignore messages sent by bots.
-    if (message.from?.is_bot) {
-      return;
+    try {
+        if (message.from?.is_bot) return;
+
+        // 1. Existing public and admin commands
+        if (await processCommand(message)) {
+            return;
+        }
+
+        // 2. New custom command management
+        if (await processAutomationCommand(message)) {
+            return;
+        }
+
+        // 3. Execute saved custom commands
+        if (await processCustomCommand(message)) {
+            return;
+        }
+
+        // 4. Automation rules
+        await processIncomingMessage(message);
+
+    } catch (error) {
+        console.error('Main message handler error:', error);
     }
-
-    // --------------------------------------------------
-    // Step 1: Process Commands
-    // --------------------------------------------------
-
-    const commandHandled = await processCommand(message);
-
-    if (commandHandled) {
-      return;
-    }
-
-    // --------------------------------------------------
-    // Step 2: Process Auto-reply Rules
-    // --------------------------------------------------
-
-    await processIncomingMessage(message);
-
-  } catch (error) {
-    console.error('Main message handler error:', error);
-  }
 }

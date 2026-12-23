@@ -1,12 +1,14 @@
 {
-  "name": "example_bot",
+  "name": "telegram-chat-automation",
   "private": true,
   "devDependencies": {
     "@tgcloud/cli": "^0.3.0"
   },
   "scripts": {
-    "deploy": "tgcloud push",
     "status": "tgcloud status",
-    "run": "tgcloud run"
+    "deploy": "tgcloud push",
+    "migrate": "tgcloud migrate",
+    "webhook": "tgcloud webhook",
+    "tasks": "tgcloud tasks"
   }
 }

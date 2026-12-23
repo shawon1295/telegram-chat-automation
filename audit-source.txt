@@ -1,0 +1,3916 @@
+
+
+========== AGENTS.md ==========
+
+# AGENTS.md
+
+Orientation for AI coding assistants (and humans) working in this project.
+This file is auto-loaded by Claude Code, Cursor, and similar tools — keep it short
+and true. For the full SDK reference (db, Bot API, fetch, tasks), see
+[docs/tgcloud-sdk.md](docs/tgcloud-sdk.md).
+
+## What this project is
+
+A **Telegram Mini App bot** running on Telegram's serverless platform. You write
+JavaScript modules (database schema, shared library code, update handlers,
+Mini App endpoints, background tasks); the
+platform runs them in a V8 isolate. The `tgcloud` CLI syncs this local project
+with the bot's cloud environment — think `wrangler`/`vercel` + `drizzle-kit`.
+
+There is no server to run locally and no `node_modules` to import from at runtime:
+the only things available inside a module are the platform SDK and other modules
+in this project.
+
+## Layout
+
+Everything the platform runs lives in the **`tgcloud/`** folder. The rest of the
+project root is yours (a mini-app front-end, config, docs).
+
+| Path                  | What it is                                                        |
+|-----------------------|-------------------------------------------------------------------|
+| `tgcloud/schema.js`   | Database schema — tables as **named exports**. One file.          |
+| `tgcloud/lib/`        | Shared modules. Subdirectories allowed (`lib/internal/util.js`).  |
+| `tgcloud/handlers/`   | Update handlers, **one level only**. Names match Telegram Bot API update types (`message`, `callback_query`, …). |
+| `tgcloud/endpoints/`  | Functions the Mini App calls (`POST /api/<name>`), **one level only**. |
+| `tgcloud/tasks/`      | Background tasks, **one level only**. Run when code calls `tasks.enqueue('<name>', …)` or a schedule fires. |
+| `tgcloud.jsonc`       | Project config. `"static"` names the build folder hosted as the Mini App; `"schedules"` runs tasks on cron. |
+| `docs/`               | Reference docs (this project's, for you). Not deployed.           |
+| `.tgcloud/`           | CLI state (credentials, snapshot, cached layout). **Never edit or read from here** — it's gitignored machine state. |
+
+Only `.js` files under `tgcloud/` (`schema.js`, `lib/`, `handlers/`, `endpoints/`, `tasks/`) are deployed
+as code, plus — when `tgcloud.jsonc` declares them — the schedules and the
+front-end's build folder as the Mini App's static files. Everything else (Markdown, config, `.tgcloud/`, the
+front-end's sources) is local-only. Module names are relative to `tgcloud/`: the
+file `tgcloud/handlers/message.js` is the module `handlers/message`.
+
+## Mini App front-end
+
+If the project root holds a front-end (Vite, React, Vue, …), its **build output**
+is deployed next to the bot and served as the Mini App at
+`https://app<app_id>.tgcloud.ai/` — `push` prints the exact URL.
+
+- `tgcloud.jsonc` → `{ "static": { "source": "dist" } }` — `source` names the
+  build folder; the other keys of the `static` object are the serving config
+  (e.g. `"spa": true` serves `index.html` for unknown extension-less paths —
+  client-side routing; `immutable`, `headers`, `redirects`). `tgcloud init` writes
+  the file when it recognizes the front-end; after that it's a normal project
+  file. JSON with comments and trailing commas (a project may use a strict-JSON
+  `tgcloud.json` instead — never both). `"static": "dist"` is accepted as a
+  shorthand for `{ "source": "dist" }`.
+  `"static": false` removes the deployed site on the next push.
+- **Build before you push.** `push` uploads the folder as it is on disk; it never
+  runs the build. `npm run deploy` (build + push) is the safe default.
+- The front-end is ordinary browser code with npm packages — none of the
+  `tgcloud/` module rules apply to it, and `tgcloud/` modules can't import it.
+  It talks to the bot's code only through **endpoints** (below).
+- The site is served from the host root, so the bundler's default `base` (`/`)
+  is right. Don't add `X-Frame-Options` or a restrictive `frame-ancestors`:
+  Telegram Web opens Mini Apps in an iframe.
+
+## Endpoints — the Mini App's server side
+
+`tgcloud/endpoints/<name>.js` is called by the Mini App as `POST /api/<name>` on
+the same host as the static site. Use it for anything the front-end can't do
+itself: the database, the Bot API, secrets.
+
+- `export default async function (input, ctx)` — `input` is the JSON body (an
+  object); the return value goes back as JSON.
+- `ctx.initData` is the Mini App's init data **verified by the platform** (same
+  shape as `Telegram.WebApp.initDataUnsafe`): `ctx.initData.user` is the caller.
+  There is no `ctx.user`. Invalid init data → `401`, the endpoint never runs.
+- Refuse with `throw new EndpointError('Out of stock', { code: 'OUT_OF_STOCK' })`
+  (`import { EndpointError } from 'sdk'`) → `400`, the Mini App gets
+  `description` + `parameters`. Any other exception → generic `500`; never
+  rely on its message reaching the client.
+- Front-end call: `Telegram.WebApp.Serverless.call('<name>', input, (err, result) => …)`
+  from the official `telegram-web-app.js` — it sends the init data; `err` has
+  `message` (description), `type` (`'ENDPOINT_ERROR'` for your `EndpointError`)
+  and `parameters`. Don't hand-roll `fetch` + init data.
+- Names: letters, digits, `_`, not starting with a digit (`getProfile`).
+  Scaffold with `npx tgcloud add endpoints/<name>`; test with
+  `npx tgcloud run endpoints/<name> '{}' --ctx '{ initData: { user: { id: 1 } } }'`.
+
+## Tasks — background work, delays, cron
+
+`tgcloud/tasks/<name>.js` runs in the background, outside any update or Mini App
+call. **There are no timers in the runtime (`setTimeout` does not exist)** — "do
+it later" is always a task. Full reference: [docs/tgcloud-sdk.md](docs/tgcloud-sdk.md).
+
+- `export default async function (input, ctx)` — `input` is the JSON object that
+  was enqueued; `ctx.task` is `{ name, enqueued_at, run_at }` (unix seconds),
+  plus `schedule: { name, time }` when a schedule started it. No user in `ctx`
+  — pass ids in `input`. The return value is ignored.
+- Enqueue from any module: `await tasks.enqueue('<name>', input, { delay })`
+  (`import { tasks } from 'sdk'`). `delay` is in **seconds**; `at` is **unix
+  seconds** or a `Date` — never `Date.now()` (milliseconds → `AT_MILLISECONDS`).
+  At most 24 h ahead, 10 enqueues per run. A refusal throws `TaskError`
+  (`.type`, `.description`, `.parameters`).
+- The task must be **deployed** before it can be enqueued (`TASK_NOT_FOUND`
+  otherwise) — `push` first.
+- **A task runs at most once. No automatic retries** — a task that throws is
+  not started again.
+- No task id, no cancel, no list. To "cancel", store a marker in the database
+  and make the task check it when it starts. To retry or continue a long job,
+  the task enqueues itself (`tasks.enqueue(ctx.task.name, { cursor }, { delay })`).
+- **Schedules** live in `tgcloud.jsonc`:
+  `"schedules": { "<name>": { "task": "<task>", "cron": "0 6 * * *" } }`
+  (optional `"input"`: a JSON object, `"enabled": false`). Cron has 5 fields,
+  **UTC only**, minimum one minute. The block is the
+  **full set**: `push` removes deployed schedules missing from it, `{}` removes
+  all, and no block at all leaves the deployed ones alone. Only a full
+  `npx tgcloud push` (no file arguments) deploys schedules.
+- Scaffold with `npx tgcloud add tasks/<name>`; test with
+  `npx tgcloud run tasks/<name> '{ chatId: 1 }'` — it runs the local code at
+  once, bypassing the queue (`ctx.task` is empty unless passed via `--ctx`).
+  `npx tgcloud tasks` shows the queue and the schedules.
+
+## Module system — the rules that bite
+
+- **Import project modules by relative path WITH the `.js` extension; import
+  the SDK by name.** (from `tgcloud/handlers/message.js`:)
+  - ✅ `import { users } from '../schema.js'`
+  - ✅ `import { addItem } from '../lib/cart.js'`
+  - ✅ `import { db, api, fetch } from 'sdk'` / `import { eq, sql } from 'sdk/db'`
+  - ❌ `import { users } from '../schema'` → a relative import must end in `.js`
+  - ❌ `import x from '../../src/x.js'` → nothing outside `tgcloud/` is reachable
+  - A module's *name* is its path inside `tgcloud/` without `.js` (`lib/cart`);
+    `tgcloud run` takes it, and `from 'lib/cart'` (no extension) also resolves —
+    but write relative imports.
+- **No filesystem, no npm packages** at runtime. Only `sdk` (and its submodules
+  like `sdk/db`) and your own project modules exist.
+- A handler module's `export default` is what the platform invokes, with the
+  update's **payload** as the first argument — for `handlers/message` that's the
+  `Message` (i.e. `update.message`), for `handlers/callback_query` the
+  `CallbackQuery`, and so on. The full `Update` (with `update_id`) is on the
+  second argument: `ctx.update`. An endpoint's and a task's `export default`
+  get `(input, ctx)` — see *Endpoints* and *Tasks* above.
+
+## Platform SDK (`import … from 'sdk'`)
+
+- **`db`** — the database (query builder + schema DSL). Full API: [docs/tgcloud-sdk.md](docs/tgcloud-sdk.md).
+- **`api`** — the Telegram Bot API. `api.<method>({...})` (e.g. `api.sendMessage`,
+  `api.getMe`) returns the **unwrapped** result and **throws `BotApiError`** on
+  failure (`import { BotApiError } from 'sdk'`; it has `.code`/`.description`/`.parameters`).
+- **`fetch`** — outbound HTTP, web-`fetch`-like (`res.status/ok`, `res.json()`,
+  `res.text()`, streaming via `for await`, redirects followed).
+- **`cache`** / **`kv`** — key-value stores with the same methods (`get`, `set`, `add`,
+  `incr`, `compareAndSwap`, …). `cache` is fast and **may lose a value at any
+  moment**; `kv` keeps it until deleted. Values are JSON, `ttl` is in seconds.
+  A miss is `null`/`false`; a refusal throws `CacheError`/`KvError`.
+  Full API: [docs/tgcloud-sdk.md](docs/tgcloud-sdk.md).
+- **`EndpointError`** — the one way an endpoint refuses a call (see *Endpoints*).
+- **`tasks`** — `tasks.enqueue(name, input?, { delay | at }?)` queues a background
+  task; throws **`TaskError`** when refused (see *Tasks*).
+
+## Database — the rules that bite
+
+Full API in [docs/tgcloud-sdk.md](docs/tgcloud-sdk.md). The non-obvious parts:
+
+- **Every DB call is async — always `await`.** `.all()`, `.get()`, `.values()`,
+  `.run()`, `db.$count()` and the raw `db.run/all/get` all return Promises.
+- **No foreign keys.** `.references()` and `foreignKey()` **throw at declaration**
+  — the runtime runs with FKs off, so they'd be silently inert. Enforce integrity
+  in application code (delete children before parents, etc.).
+- **Drops happen only via `.deprecated('reason')`** on a column/table/index.
+  Deleting the declaration does *not* drop anything.
+- **Type changes aren't automatic** — do them by hand with `db.run(...)`.
+
+## Deploy & migrate workflow
+
+**Deploying never touches the database.** Schema sync is a separate, explicit step.
+
+The CLI is a local dev-dependency, so run it with `npx tgcloud <command>` (or use
+the `npm run` scripts in package.json — e.g. `npm run deploy`):
+
+```
+npx tgcloud status     # what changed locally vs the cloud
+npx tgcloud push       # deploy modules (and schedules, and the static build) to the cloud
+npx tgcloud migrate    # apply tgcloud/schema.js changes to the database (interactive)
+npx tgcloud run <module> [args]   # execute a handler, endpoint or task server-side
+npx tgcloud pull       # bring the local project in line with the cloud
+npx tgcloud login      # link this project to a bot
+npx tgcloud webhook    # show the bot's webhook and whether it matches your handlers
+npx tgcloud tasks      # show the task queue and the schedules with their next run (UTC)
+```
+
+After you change `tgcloud/schema.js`, `push` reports what the DB *would* change but applies
+nothing — run `npx tgcloud migrate` to actually apply it.
+
+The platform manages the bot's webhook for you, derived from your deployed
+`handlers/*`, and refreshes it on `push`. If it ever drifts — e.g. someone called
+`setWebhook` with the raw bot token — `npx tgcloud webhook` shows the mismatch and
+`npx tgcloud webhook sync` repairs it.
+
+
+
+========== tgcloud.jsonc ==========
+
+{
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+
+  "static": {
+    "source": "mini-app",
+    "spa": true
+  }
+}
+
+
+========== package.json ==========
+
+{
+  "name": "telegram-chat-automation",
+  "private": true,
+  "devDependencies": {
+    "@tgcloud/cli": "^0.3.0"
+  },
+  "scripts": {
+    "status": "tgcloud status",
+    "deploy": "tgcloud push",
+    "migrate": "tgcloud migrate",
+    "webhook": "tgcloud webhook",
+    "tasks": "tgcloud tasks"
+  }
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\schema.js ==========
+
+import {
+    table,
+    integer,
+    text,
+    boolean,
+    json,
+    index,
+    sql
+} from 'sdk/db';
+
+// ==================================================
+// Automation Rules
+// ==================================================
+
+export const rules = table('rules', {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+
+    name: text('name').notNull(),
+
+    triggerText: text('trigger_text')
+        .notNull()
+        .default('*'),
+
+    matchMode: text('match_mode')
+        .notNull()
+        .default('contains'),
+
+    caseSensitive: boolean('case_sensitive')
+        .notNull()
+        .default(false),
+
+    responseText: text('response_text').notNull(),
+
+    enabled: boolean('enabled')
+        .notNull()
+        .default(true),
+
+    priority: integer('priority')
+        .notNull()
+        .default(0),
+
+    cooldownSeconds: integer('cooldown_seconds')
+        .notNull()
+        .default(0),
+
+    delaySeconds: integer('delay_seconds')
+        .notNull()
+        .default(0),
+
+    lastTriggeredAt: integer('last_triggered_at'),
+
+    chatId: integer('chat_id'),
+
+    userId: integer('user_id'),
+
+    createdAt: integer('created_at', {
+        mode: 'timestamp'
+    }).default(sql`(unixepoch())`),
+
+    updatedAt: integer('updated_at', {
+        mode: 'timestamp'
+    }).default(sql`(unixepoch())`)
+}, (t) => ({
+    priorityIdx: index('idx_rules_priority')
+        .on(t.enabled, t.priority)
+}));
+
+// ==================================================
+// Custom Commands
+// ==================================================
+
+export const customCommands = table('custom_commands', {
+    id: integer('id').primaryKey({
+        autoIncrement: true
+    }),
+
+    command: text('command').notNull(),
+
+    description: text('description'),
+
+    responseText: text('response_text').notNull(),
+
+    enabled: boolean('enabled')
+        .notNull()
+        .default(true),
+
+    createdAt: integer('created_at', {
+        mode: 'timestamp'
+    }).default(sql`(unixepoch())`)
+});
+
+// ==================================================
+// Application Settings
+// ==================================================
+
+export const appSettings = table('app_settings', {
+    key: text('key').primaryKey(),
+
+    value: json('value'),
+
+    updatedAt: integer('updated_at', {
+        mode: 'timestamp'
+    }).default(sql`(unixepoch())`)
+});
+
+// ==================================================
+// Activity Logs
+// ==================================================
+
+export const activityLogs = table('activity_logs', {
+    id: integer('id').primaryKey({
+        autoIncrement: true
+    }),
+
+    event: text('event').notNull(),
+
+    chatId: integer('chat_id'),
+
+    userId: integer('user_id'),
+
+    details: json('details'),
+
+    createdAt: integer('created_at', {
+        mode: 'timestamp'
+    }).default(sql`(unixepoch())`)
+}, (t) => ({
+    createdIdx: index('idx_activity_logs_created')
+        .on(t.createdAt)
+}));
+
+
+========== C:\Users\USER\example_bot\tgcloud\endpoints\commands.js ==========
+
+import { db, EndpointError } from 'sdk';
+import { eq, desc } from 'sdk/db';
+
+import { customCommands } from '../schema.js';
+import { isAdminEndpoint } from '../lib/auth.js';
+
+function fail(message, code = 'INVALID_INPUT') {
+    throw new EndpointError(message, { code });
+}
+
+function validateCommand(command) {
+    const name = String(command?.command || '')
+        .replace(/^\//, '')
+        .toLowerCase();
+
+    const responseText = String(command?.responseText || '');
+    const description = command?.description
+        ? String(command.description)
+        : null;
+
+    if (!/^[a-z][a-z0-9_]{0,31}$/.test(name)) {
+        fail('Invalid command name.');
+    }
+
+    if (!responseText || responseText.length > 4000) {
+        fail('Response must contain 1–4000 characters.');
+    }
+
+    if (description && description.length > 500) {
+        fail('Description is too long.');
+    }
+
+    return {
+        command: name,
+        responseText,
+        description,
+        enabled: command.enabled !== false
+    };
+}
+
+export default async function (input, ctx) {
+    if (!isAdminEndpoint(ctx)) {
+        fail('Admin access required.', 'FORBIDDEN');
+    }
+
+    const action = input?.action;
+
+    if (action === 'list') {
+        return await db.select()
+            .from(customCommands)
+            .orderBy(desc(customCommands.id))
+            .all();
+    }
+
+    if (action === 'create') {
+        const data = validateCommand(input.command);
+
+        const existing = await db.select()
+            .from(customCommands)
+            .where(eq(customCommands.command, data.command))
+            .get();
+
+        if (existing) fail('Command already exists.', 'DUPLICATE');
+
+        await db.insert(customCommands).values(data).run();
+
+        return { success: true };
+    }
+
+    if (action === 'update') {
+        const id = Number(input.id);
+        const data = validateCommand(input.command);
+
+        if (!Number.isSafeInteger(id) || id < 1) {
+            fail('Invalid command ID.');
+        }
+
+        const existing = await db.select()
+            .from(customCommands)
+            .where(eq(customCommands.id, id))
+            .get();
+
+        if (!existing) fail('Command not found.', 'NOT_FOUND');
+
+        const duplicate = await db.select()
+            .from(customCommands)
+            .where(eq(customCommands.command, data.command))
+            .get();
+
+        if (duplicate && duplicate.id !== id) {
+            fail('Command name already exists.', 'DUPLICATE');
+        }
+
+        await db.update(customCommands)
+            .set(data)
+            .where(eq(customCommands.id, id))
+            .run();
+
+        return { success: true };
+    }
+
+    if (action === 'delete') {
+        const id = Number(input.id);
+
+        if (!Number.isSafeInteger(id) || id < 1) {
+            fail('Invalid command ID.');
+        }
+
+        await db.delete(customCommands)
+            .where(eq(customCommands.id, id))
+            .run();
+
+        return { success: true };
+    }
+
+    if (action === 'toggle') {
+        const id = Number(input.id);
+
+        const existing = await db.select()
+            .from(customCommands)
+            .where(eq(customCommands.id, id))
+            .get();
+
+        if (!existing) fail('Command not found.', 'NOT_FOUND');
+
+        await db.update(customCommands)
+            .set({ enabled: !existing.enabled })
+            .where(eq(customCommands.id, id))
+            .run();
+
+        return {
+            success: true,
+            enabled: !existing.enabled
+        };
+    }
+
+    fail('Unknown commands action.');
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\endpoints\dashboard.js ==========
+
+import { db, EndpointError } from 'sdk';
+import { desc } from 'sdk/db';
+
+import {
+    rules,
+    customCommands,
+    activityLogs
+} from '../schema.js';
+
+import { isAdminEndpoint } from '../lib/auth.js';
+
+export default async function (input, ctx) {
+    if (!isAdminEndpoint(ctx)) {
+        throw new EndpointError(
+            'Admin access required.',
+            { code: 'FORBIDDEN' }
+        );
+    }
+
+    const [
+        allRules,
+        allCommands,
+        recentLogs
+    ] = await Promise.all([
+        db.select().from(rules).all(),
+        db.select().from(customCommands).all(),
+        db.select()
+            .from(activityLogs)
+            .orderBy(desc(activityLogs.createdAt))
+            .limit(20)
+            .all()
+    ]);
+
+    return {
+        rules: {
+            total: allRules.length,
+            enabled: allRules.filter(item => item.enabled).length,
+            disabled: allRules.filter(item => !item.enabled).length
+        },
+
+        commands: {
+            total: allCommands.length,
+            enabled: allCommands.filter(item => item.enabled).length,
+            disabled: allCommands.filter(item => !item.enabled).length
+        },
+
+        recentActivity: recentLogs
+    };
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\endpoints\rules.js ==========
+
+import { db, EndpointError } from 'sdk';
+import { eq, desc } from 'sdk/db';
+
+import { rules } from '../schema.js';
+import { isAdminEndpoint } from '../lib/auth.js';
+import { validateSafeRegex } from '../lib/matcher.js';
+
+function fail(message, code = 'INVALID_INPUT') {
+    throw new EndpointError(message, { code });
+}
+
+function validateRule(rule) {
+    if (!rule || typeof rule !== 'object') {
+        fail('Invalid rule data.');
+    }
+
+    const name = String(rule.name || '').trim();
+    const triggerText = String(rule.triggerText || '');
+    const responseText = String(rule.responseText || '');
+    const matchMode = String(rule.matchMode || 'contains');
+
+    const modes = [
+        'exact',
+        'contains',
+        'starts_with',
+        'ends_with',
+        'regex',
+        'any'
+    ];
+
+    if (!name || name.length > 100) fail('Invalid rule name.');
+    if (!triggerText || triggerText.length > 500) fail('Invalid trigger.');
+    if (!responseText || responseText.length > 4000) fail('Invalid response.');
+    if (!modes.includes(matchMode)) fail('Invalid matching mode.');
+
+    if (matchMode === 'regex') {
+        const result = validateSafeRegex(triggerText);
+        if (!result.valid) fail(result.error);
+    }
+
+    const priority = Number(rule.priority ?? 0);
+    const cooldownSeconds = Number(rule.cooldownSeconds ?? 0);
+    const delaySeconds = Number(rule.delaySeconds ?? 0);
+
+    if (!Number.isSafeInteger(priority) || priority < -100000 || priority > 100000) {
+        fail('Priority must be between -100000 and 100000.');
+    }
+
+    if (!Number.isSafeInteger(cooldownSeconds) || cooldownSeconds < 0 || cooldownSeconds > 86400) {
+        fail('Cooldown must be between 0 and 86400 seconds.');
+    }
+
+    if (!Number.isSafeInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 86400) {
+        fail('Delay must be between 0 and 86400 seconds.');
+    }
+
+    for (const key of ['chatId', 'userId']) {
+        if (
+            rule[key] !== undefined &&
+            rule[key] !== null &&
+            !Number.isSafeInteger(Number(rule[key]))
+        ) {
+            fail(`Invalid ${key}.`);
+        }
+    }
+
+    return {
+        name,
+        triggerText,
+        responseText,
+        matchMode,
+        caseSensitive: rule.caseSensitive === true,
+        enabled: rule.enabled !== false,
+        priority,
+        cooldownSeconds,
+        delaySeconds,
+        chatId: rule.chatId == null ? null : Number(rule.chatId),
+        userId: rule.userId == null ? null : Number(rule.userId)
+    };
+}
+
+export default async function (input, ctx) {
+    if (!isAdminEndpoint(ctx)) {
+        fail('Admin access required.', 'FORBIDDEN');
+    }
+
+    const action = input?.action;
+
+    if (action === 'list') {
+        return await db.select()
+            .from(rules)
+            .orderBy(desc(rules.priority))
+            .all();
+    }
+
+    if (action === 'create') {
+        const data = validateRule(input.rule);
+
+        await db.insert(rules).values(data).run();
+
+        return { success: true };
+    }
+
+    if (action === 'update') {
+        const id = Number(input.id);
+
+        if (!Number.isSafeInteger(id) || id < 1) {
+            fail('Invalid rule ID.');
+        }
+
+        const data = validateRule(input.rule);
+
+        const existing = await db.select()
+            .from(rules)
+            .where(eq(rules.id, id))
+            .get();
+
+        if (!existing) fail('Rule not found.', 'NOT_FOUND');
+
+        await db.update(rules)
+            .set({
+                ...data,
+                updatedAt: new Date()
+            })
+            .where(eq(rules.id, id))
+            .run();
+
+        return { success: true };
+    }
+
+    if (action === 'delete') {
+        const id = Number(input.id);
+
+        if (!Number.isSafeInteger(id) || id < 1) {
+            fail('Invalid rule ID.');
+        }
+
+        await db.delete(rules)
+            .where(eq(rules.id, id))
+            .run();
+
+        return { success: true };
+    }
+
+    if (action === 'toggle') {
+        const id = Number(input.id);
+
+        const existing = await db.select()
+            .from(rules)
+            .where(eq(rules.id, id))
+            .get();
+
+        if (!existing) fail('Rule not found.', 'NOT_FOUND');
+
+        await db.update(rules)
+            .set({
+                enabled: !existing.enabled,
+                updatedAt: new Date()
+            })
+            .where(eq(rules.id, id))
+            .run();
+
+        return {
+            success: true,
+            enabled: !existing.enabled
+        };
+    }
+
+    fail('Unknown rules action.');
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\endpoints\settings.js ==========
+
+import { db, EndpointError } from 'sdk';
+import { eq, asc } from 'sdk/db';
+
+import { appSettings } from '../schema.js';
+import { isAdminEndpoint } from '../lib/auth.js';
+
+function fail(message, code = 'INVALID_INPUT') {
+    throw new EndpointError(message, { code });
+}
+
+export default async function (input, ctx) {
+    if (!isAdminEndpoint(ctx)) {
+        fail('Admin access required.', 'FORBIDDEN');
+    }
+
+    const action = input?.action;
+
+    if (action === 'list') {
+        return await db.select()
+            .from(appSettings)
+            .orderBy(asc(appSettings.key))
+            .all();
+    }
+
+    if (action === 'set') {
+        const key = String(input.key || '').trim();
+
+        if (!key || key.length > 100) {
+            fail('Invalid setting key.');
+        }
+
+        if (!Object.prototype.hasOwnProperty.call(input, 'value')) {
+            fail('Setting value is required.');
+        }
+
+        const existing = await db.select()
+            .from(appSettings)
+            .where(eq(appSettings.key, key))
+            .get();
+
+        if (existing) {
+            await db.update(appSettings)
+                .set({
+                    value: input.value,
+                    updatedAt: new Date()
+                })
+                .where(eq(appSettings.key, key))
+                .run();
+        } else {
+            await db.insert(appSettings).values({
+                key,
+                value: input.value,
+                updatedAt: new Date()
+            }).run();
+        }
+
+        return { success: true };
+    }
+
+    if (action === 'delete') {
+        const key = String(input.key || '').trim();
+
+        if (!key) fail('Setting key is required.');
+
+        await db.delete(appSettings)
+            .where(eq(appSettings.key, key))
+            .run();
+
+        return { success: true };
+    }
+
+    fail('Unknown settings action.');
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\handlers\message.js ==========
+
+import { processCommand } from '../lib/command-engine.js';
+
+import {
+    processAutomationCommand,
+    processCustomCommand
+} from '../lib/automation-command-engine.js';
+
+import {
+    processIncomingMessage
+} from '../lib/rule-engine.js';
+
+export default async function (message, ctx) {
+    if (!message?.chat?.id) return;
+
+    try {
+        if (message.from?.is_bot) return;
+
+        // 1. Existing public and admin commands
+        if (await processCommand(message)) {
+            return;
+        }
+
+        // 2. New custom command management
+        if (await processAutomationCommand(message)) {
+            return;
+        }
+
+        // 3. Execute saved custom commands
+        if (await processCustomCommand(message)) {
+            return;
+        }
+
+        // 4. Automation rules
+        await processIncomingMessage(message);
+
+    } catch (error) {
+        console.error('Main message handler error:', error);
+    }
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\lib\auth.js ==========
+
+// ==================================================
+// Telegram Chat Automation
+// Admin Authentication
+// Author: SHAWON
+// ==================================================
+
+const ADMIN_USER_ID = '7300540803';
+
+export function isAdmin(user) {
+    if (!user) return false;
+
+    const userId = typeof user === 'object'
+        ? user.id
+        : user;
+
+    return userId !== undefined &&
+        userId !== null &&
+        String(userId) === ADMIN_USER_ID;
+}
+
+export function isAdminMessage(message) {
+    return isAdmin(message?.from);
+}
+
+export function isAdminEndpoint(ctx) {
+    return isAdmin(ctx?.initData?.user);
+}
+
+export function checkAdmin(user) {
+    if (isAdmin(user)) {
+        return {
+            authorized: true,
+            role: 'admin'
+        };
+    }
+
+    return {
+        authorized: false,
+        role: 'user',
+        error: 'ADMIN_ACCESS_REQUIRED'
+    };
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\lib\automation-command-engine.js ==========
+
+import { db, api } from 'sdk';
+import { eq, desc } from 'sdk/db';
+
+import {
+    customCommands,
+    rules,
+    activityLogs
+} from '../schema.js';
+
+import { isAdminMessage } from './auth.js';
+import {
+    renderTemplate,
+    sendText
+} from './reply-engine.js';
+
+const ADMIN_COMMANDS = new Set([
+    'commands',
+    'create_command',
+    'edit_command',
+    'delete_command',
+    'toggle_command',
+    'set_rule_delay'
+]);
+
+function parseCommand(text) {
+    if (typeof text !== 'string' || !text.startsWith('/')) {
+        return null;
+    }
+
+    const firstSpace = text.search(/\s/);
+
+    const raw = firstSpace === -1
+        ? text.slice(1)
+        : text.slice(1, firstSpace);
+
+    return {
+        name: raw.split('@')[0].toLowerCase(),
+        args: firstSpace === -1
+            ? ''
+            : text.slice(firstSpace).trim()
+    };
+}
+
+function parseFields(text) {
+    const result = [];
+    let current = '';
+
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+
+        if (char === '\\' && i + 1 < text.length) {
+            const next = text[i + 1];
+
+            if (next === '|' || next === '\\') {
+                current += next;
+                i++;
+                continue;
+            }
+        }
+
+        if (char === '|') {
+            result.push(current.trim());
+            current = '';
+            continue;
+        }
+
+        current += char;
+    }
+
+    result.push(current.trim());
+
+    return result;
+}
+
+function validCommandName(name) {
+    return /^[a-z][a-z0-9_]{0,31}$/.test(name);
+}
+
+async function logActivity(message, event, details) {
+    try {
+        await db.insert(activityLogs).values({
+            event,
+            chatId: message.chat.id,
+            userId: message.from?.id ?? null,
+            details
+        }).run();
+    } catch (error) {
+        console.error('Automation activity log failed:', error);
+    }
+}
+
+async function listCommands(message) {
+    const rows = await db.select()
+        .from(customCommands)
+        .orderBy(desc(customCommands.id))
+        .all();
+
+    if (!rows.length) {
+        await sendText(message.chat.id, 'No custom commands found.');
+        return;
+    }
+
+    let output = 'CUSTOM COMMANDS\n\n';
+
+    for (const item of rows) {
+        output +=
+            `ID: ${item.id}\n` +
+            `Command: /${item.command}\n` +
+            `Status: ${item.enabled ? 'Enabled' : 'Disabled'}\n` +
+            `Description: ${item.description || '-'}\n\n`;
+    }
+
+    await sendText(message.chat.id, output);
+}
+
+async function createCommand(message, args) {
+    const fields = parseFields(args);
+
+    const name = (fields[0] || '').replace(/^\//, '').toLowerCase();
+    const response = fields[1] || '';
+    const description = fields[2] || null;
+
+    if (
+        fields.length < 2 ||
+        !validCommandName(name) ||
+        !response ||
+        response.length > 4000 ||
+        (description && description.length > 500)
+    ) {
+        await sendText(
+            message.chat.id,
+            'Usage:\n' +
+            '/create_command | command_name | response | description\n\n' +
+            'Example:\n' +
+            '/create_command | welcome | Welcome {{first_name}}!'
+        );
+        return;
+    }
+
+    const existing = await db.select()
+        .from(customCommands)
+        .where(eq(customCommands.command, name))
+        .get();
+
+    if (existing) {
+        await sendText(
+            message.chat.id,
+            'This command already exists. Use /edit_command.'
+        );
+        return;
+    }
+
+    await db.insert(customCommands).values({
+        command: name,
+        responseText: response,
+        description,
+        enabled: true
+    }).run();
+
+    await logActivity(message, 'custom_command_created', {
+        command: name
+    });
+
+    await sendText(
+        message.chat.id,
+        `Custom command /${name} created successfully.`
+    );
+}
+
+async function editCommand(message, args) {
+    const fields = parseFields(args);
+
+    const id = Number(fields[0]);
+    const name = (fields[1] || '').replace(/^\//, '').toLowerCase();
+    const response = fields[2] || '';
+    const description = fields[3] || null;
+
+    if (
+        !Number.isSafeInteger(id) ||
+        id < 1 ||
+        !validCommandName(name) ||
+        !response ||
+        response.length > 4000
+    ) {
+        await sendText(
+            message.chat.id,
+            'Usage:\n' +
+            '/edit_command | id | command_name | response | description'
+        );
+        return;
+    }
+
+    const existing = await db.select()
+        .from(customCommands)
+        .where(eq(customCommands.id, id))
+        .get();
+
+    if (!existing) {
+        await sendText(message.chat.id, 'Command not found.');
+        return;
+    }
+
+    const duplicate = await db.select()
+        .from(customCommands)
+        .where(eq(customCommands.command, name))
+        .get();
+
+    if (duplicate && duplicate.id !== id) {
+        await sendText(message.chat.id, 'That command name is already in use.');
+        return;
+    }
+
+    await db.update(customCommands)
+        .set({
+            command: name,
+            responseText: response,
+            description
+        })
+        .where(eq(customCommands.id, id))
+        .run();
+
+    await logActivity(message, 'custom_command_updated', {
+        id,
+        command: name
+    });
+
+    await sendText(message.chat.id, 'Custom command updated.');
+}
+
+async function deleteCommand(message, args) {
+    const id = Number(args.trim());
+
+    if (!Number.isSafeInteger(id) || id < 1) {
+        await sendText(
+            message.chat.id,
+            'Usage: /delete_command | id'
+        );
+        return;
+    }
+
+    const existing = await db.select()
+        .from(customCommands)
+        .where(eq(customCommands.id, id))
+        .get();
+
+    if (!existing) {
+        await sendText(message.chat.id, 'Command not found.');
+        return;
+    }
+
+    await db.delete(customCommands)
+        .where(eq(customCommands.id, id))
+        .run();
+
+    await logActivity(message, 'custom_command_deleted', {
+        id,
+        command: existing.command
+    });
+
+    await sendText(message.chat.id, 'Custom command deleted.');
+}
+
+async function toggleCommand(message, args) {
+    const id = Number(args.trim());
+
+    if (!Number.isSafeInteger(id) || id < 1) {
+        await sendText(
+            message.chat.id,
+            'Usage: /toggle_command | id'
+        );
+        return;
+    }
+
+    const existing = await db.select()
+        .from(customCommands)
+        .where(eq(customCommands.id, id))
+        .get();
+
+    if (!existing) {
+        await sendText(message.chat.id, 'Command not found.');
+        return;
+    }
+
+    await db.update(customCommands)
+        .set({
+            enabled: !existing.enabled
+        })
+        .where(eq(customCommands.id, id))
+        .run();
+
+    await sendText(
+        message.chat.id,
+        `Command /${existing.command} is now ${!existing.enabled ? 'enabled' : 'disabled'}.`
+    );
+}
+
+async function setRuleDelay(message, args) {
+    const fields = parseFields(args);
+
+    const id = Number(fields[0]);
+    const seconds = Number(fields[1]);
+
+    if (
+        !Number.isSafeInteger(id) ||
+        id < 1 ||
+        !Number.isSafeInteger(seconds) ||
+        seconds < 0 ||
+        seconds > 86400
+    ) {
+        await sendText(
+            message.chat.id,
+            'Usage:\n/set_rule_delay | rule_id | seconds\n\n' +
+            '0 = Immediate reply\n' +
+            'Maximum = 86400 seconds (24 hours)'
+        );
+        return;
+    }
+
+    const rule = await db.select()
+        .from(rules)
+        .where(eq(rules.id, id))
+        .get();
+
+    if (!rule) {
+        await sendText(message.chat.id, 'Rule not found.');
+        return;
+    }
+
+    await db.update(rules)
+        .set({
+            delaySeconds: seconds,
+            updatedAt: new Date()
+        })
+        .where(eq(rules.id, id))
+        .run();
+
+    await logActivity(message, 'rule_delay_updated', {
+        ruleId: id,
+        delaySeconds: seconds
+    });
+
+    await sendText(
+        message.chat.id,
+        `Rule #${id} delay updated to ${seconds} seconds.`
+    );
+}
+
+export async function processAutomationCommand(message) {
+    const text = message.text || message.caption || '';
+    const parsed = parseCommand(text);
+
+    if (!parsed || !ADMIN_COMMANDS.has(parsed.name)) {
+        return false;
+    }
+
+    if (!isAdminMessage(message)) {
+        await sendText(message.chat.id, 'Admin access required.');
+        return true;
+    }
+
+    try {
+        switch (parsed.name) {
+            case 'commands':
+                await listCommands(message);
+                break;
+
+            case 'create_command':
+                await createCommand(message, parsed.args);
+                break;
+
+            case 'edit_command':
+                await editCommand(message, parsed.args);
+                break;
+
+            case 'delete_command':
+                await deleteCommand(message, parsed.args);
+                break;
+
+            case 'toggle_command':
+                await toggleCommand(message, parsed.args);
+                break;
+
+            case 'set_rule_delay':
+                await setRuleDelay(message, parsed.args);
+                break;
+        }
+
+    } catch (error) {
+        console.error('Automation command error:', error);
+
+        await sendText(
+            message.chat.id,
+            'An error occurred while processing the command.'
+        );
+    }
+
+    return true;
+}
+
+export async function processCustomCommand(message) {
+    if (message.from?.is_bot) return false;
+
+    const text = message.text || '';
+    const parsed = parseCommand(text);
+
+    if (!parsed) return false;
+
+    // Built-in and admin commands are not custom commands.
+    if (
+        parsed.name === 'start' ||
+        parsed.name === 'help' ||
+        parsed.name === 'menu' ||
+        ADMIN_COMMANDS.has(parsed.name)
+    ) {
+        return false;
+    }
+
+    const command = await db.select()
+        .from(customCommands)
+        .where(eq(customCommands.command, parsed.name))
+        .get();
+
+    if (!command || !command.enabled) {
+        return false;
+    }
+
+    const response = renderTemplate(
+        command.responseText,
+        message
+    );
+
+    if (!response.trim()) return true;
+
+    await sendText(
+        message.chat.id,
+        response,
+        {
+            replyToMessageId: message.message_id
+        }
+    );
+
+    await logActivity(message, 'custom_command_executed', {
+        commandId: command.id,
+        command: command.command
+    });
+
+    return true;
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\lib\command-engine.js ==========
+
+import { db, api, InputFile } from 'sdk';
+import { eq, desc } from 'sdk/db';
+
+import {
+    rules,
+    customCommands,
+    activityLogs,
+    appSettings
+} from '../schema.js';
+
+import { isAdminMessage } from './auth.js';
+
+import {
+    matchRule,
+    validateSafeRegex
+} from './matcher.js';
+
+// ==================================================
+// Telegram Chat Automation
+// Command Engine v2
+// Author: SHAWON
+// ==================================================
+
+const MAX_RULES_DISPLAY = 15;
+const TELEGRAM_MESSAGE_LIMIT = 3900;
+const MAX_RESTORE_FILE_BYTES = 20 * 1024 * 1024;
+
+const BACKUP_FORMAT = 'shawon-chat-automation-backup';
+const BACKUP_VERSION = 1;
+
+const VALID_MODES = [
+    'exact',
+    'contains',
+    'starts_with',
+    'ends_with',
+    'regex',
+    'any'
+];
+
+const PUBLIC_COMMANDS = new Set([
+    'start',
+    'help',
+    'menu'
+]);
+
+const ADMIN_COMMANDS = new Set([
+    'rules',
+    'create_rule',
+    'edit_rule',
+    'delete_rule',
+    'toggle_rule',
+    'test_rule',
+    'settings',
+    'stats',
+    'backup',
+    'restore',
+    'regex_test'
+]);
+
+// --------------------------------------------------
+// Telegram Message Sender
+// --------------------------------------------------
+
+async function sendText(chatId, text) {
+    const content = String(text ?? '');
+
+    if (!content) return;
+
+    const limit = TELEGRAM_MESSAGE_LIMIT;
+
+    let chunk = '';
+    let units = 0;
+
+    for (const character of content) {
+        const charUnits = character.length;
+
+        if (units + charUnits > limit) {
+            await api.sendMessage({
+                chat_id: chatId,
+                text: chunk
+            });
+
+            chunk = '';
+            units = 0;
+        }
+
+        chunk += character;
+        units += charUnits;
+    }
+
+    if (chunk) {
+        await api.sendMessage({
+            chat_id: chatId,
+            text: chunk
+        });
+    }
+}
+
+// --------------------------------------------------
+// Command Parser
+// --------------------------------------------------
+
+function parseCommand(messageText) {
+    if (typeof messageText !== 'string') {
+        return null;
+    }
+
+    const text = messageText.trim();
+
+    if (!text.startsWith('/')) {
+        return null;
+    }
+
+    const firstSpace = text.search(/\s/);
+
+    const rawCommand = firstSpace === -1
+        ? text.slice(1)
+        : text.slice(1, firstSpace);
+
+    const command = rawCommand
+        .split('@')[0]
+        .toLowerCase();
+
+    if (!/^[a-z0-9_]{1,32}$/.test(command)) {
+        return null;
+    }
+
+    return {
+        command,
+        argumentText: firstSpace === -1
+            ? ''
+            : text.slice(firstSpace).trim()
+    };
+}
+
+// --------------------------------------------------
+// Pipe Argument Parser
+// --------------------------------------------------
+
+function parsePipeFields(text) {
+    const fields = [];
+    let current = '';
+
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+
+        if (char === '\\' && i + 1 < text.length) {
+            const next = text[i + 1];
+
+            if (next === '|' || next === '\\') {
+                current += next;
+                i++;
+                continue;
+            }
+        }
+
+        if (char === '|') {
+            fields.push(current.trim());
+            current = '';
+            continue;
+        }
+
+        current += char;
+    }
+
+    fields.push(current.trim());
+
+    return fields;
+}
+
+// --------------------------------------------------
+// Input Validators
+// --------------------------------------------------
+
+function parseId(value) {
+    if (!/^[1-9]\d*$/.test(value)) {
+        return null;
+    }
+
+    const id = Number(value);
+
+    return Number.isSafeInteger(id) ? id : null;
+}
+
+function parsePriority(value, defaultValue = 0) {
+    if (value === undefined || value === '') {
+        return defaultValue;
+    }
+
+    if (!/^-?\d+$/.test(value)) {
+        return null;
+    }
+
+    const number = Number(value);
+
+    if (
+        !Number.isSafeInteger(number) ||
+        number < -100000 ||
+        number > 100000
+    ) {
+        return null;
+    }
+
+    return number;
+}
+
+function parseCooldown(value, defaultValue = 0) {
+    if (value === undefined || value === '') {
+        return defaultValue;
+    }
+
+    if (!/^\d+$/.test(value)) {
+        return null;
+    }
+
+    const seconds = Number(value);
+
+    if (
+        !Number.isSafeInteger(seconds) ||
+        seconds < 0 ||
+        seconds > 86400
+    ) {
+        return null;
+    }
+
+    return seconds;
+}
+
+function parseBoolean(value, defaultValue = false) {
+    if (value === undefined || value === '') {
+        return defaultValue;
+    }
+
+    const normalized = value.toLowerCase();
+
+    if (['true', 'yes', '1', 'on'].includes(normalized)) {
+        return true;
+    }
+
+    if (['false', 'no', '0', 'off'].includes(normalized)) {
+        return false;
+    }
+
+    return null;
+}
+
+function validRuleFields(name, trigger, mode, response) {
+    if (!name || name.length > 100) {
+        return false;
+    }
+
+    if (!trigger || trigger.length > 500) {
+        return false;
+    }
+
+    if (!VALID_MODES.includes(mode)) {
+        return false;
+    }
+
+    if (!response || response.length > 4000) {
+        return false;
+    }
+
+    if (mode === 'regex') {
+        const validation = validateSafeRegex(trigger);
+
+        if (!validation.valid) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// --------------------------------------------------
+// Start / Help / Menu
+// --------------------------------------------------
+
+async function handleStart(message) {
+    const name = message.from?.first_name || 'there';
+
+    await sendText(
+        message.chat.id,
+        `Hello, ${name}! 👋\n\n` +
+        `Welcome to Chat Automation Bot.\n\n` +
+        `I can automatically reply to messages ` +
+        `based on configured rules.\n\n` +
+        `Use /help to see available commands.`
+    );
+}
+
+async function handleHelp(message) {
+    const text =
+        `📚 Chat Automation - Help\n\n` +
+        `Public Commands:\n` +
+        `/start - Start the bot\n` +
+        `/help - Show help\n` +
+        `/menu - Main menu\n\n` +
+        `Admin Commands:\n` +
+        `/rules - View all rules\n` +
+        `/create_rule - Create a rule\n` +
+        `/edit_rule - Edit a rule\n` +
+        `/delete_rule - Delete a rule\n` +
+        `/toggle_rule - Enable/Disable a rule\n` +
+        `/test_rule - Test a rule\n` +
+        `/regex_test - Test Regex patterns\n` +
+        `/stats - View bot statistics\n` +
+        `/settings - View bot settings\n` +
+        `/backup - Export bot data\n` +
+        `/restore - Restore bot data\n\n` +
+        `Admin commands are restricted to the bot owner.`;
+
+    await sendText(message.chat.id, text);
+}
+
+async function handleMenu(message) {
+    const admin = isAdminMessage(message);
+
+    let text =
+        `🤖 Chat Automation Menu\n\n` +
+        `/start - Start\n` +
+        `/help - Help`;
+
+    if (admin) {
+        text +=
+            `\n\n🔐 Admin Menu\n` +
+            `/rules - View rules\n` +
+            `/create_rule - Create rule\n` +
+            `/edit_rule - Edit rule\n` +
+            `/delete_rule - Delete rule\n` +
+            `/toggle_rule - Toggle rule\n` +
+            `/test_rule - Test rule\n` +
+            `/regex_test - Test Regex\n` +
+            `/stats - Statistics\n` +
+            `/settings - Settings\n` +
+            `/backup - Backup\n` +
+            `/restore - Restore`;
+    }
+
+    await sendText(message.chat.id, text);
+}
+
+// --------------------------------------------------
+// List Rules
+// --------------------------------------------------
+
+async function handleRules(message) {
+    const allRules = await db
+        .select()
+        .from(rules)
+        .orderBy(desc(rules.priority))
+        .limit(MAX_RULES_DISPLAY)
+        .all();
+
+    if (!allRules.length) {
+        await sendText(
+            message.chat.id,
+            '📭 No automation rules found.\n\n' +
+            'Create your first rule using /create_rule.'
+        );
+
+        return;
+    }
+
+    const lines = [
+        '📋 Automation Rules',
+        '━━━━━━━━━━━━━━━━━━'
+    ];
+
+    for (const rule of allRules) {
+        lines.push(
+            `${rule.enabled ? '🟢' : '🔴'} #${rule.id} ${rule.name}`,
+            `Trigger: ${rule.triggerText}`,
+            `Mode: ${rule.matchMode}`,
+            `Priority: ${rule.priority}`,
+            `Case Sensitive: ${rule.caseSensitive ? 'Yes' : 'No'}`,
+            `Cooldown: ${rule.cooldownSeconds || 0}s`,
+            `Chat ID: ${rule.chatId ?? 'All'}`,
+            `User ID: ${rule.userId ?? 'All'}`,
+            '──────────────────'
+        );
+    }
+
+    if (allRules.length === MAX_RULES_DISPLAY) {
+        lines.push(
+            `Showing up to ${MAX_RULES_DISPLAY} rules.`
+        );
+    }
+
+    await sendText(message.chat.id, lines.join('\n'));
+}
+
+// --------------------------------------------------
+// Create Rule
+// --------------------------------------------------
+
+async function handleCreateRule(message, argumentText) {
+    const fields = parsePipeFields(argumentText);
+
+    if (fields.length < 4 || fields.length > 7) {
+        await sendText(
+            message.chat.id,
+            '❌ Invalid format.\n\n' +
+            'Usage:\n' +
+            '/create_rule name | trigger | mode | response | priority | case_sensitive | cooldown\n\n' +
+            'Example:\n' +
+            '/create_rule Greeting | hello | contains | Hello! Welcome. | 10 | false | 60'
+        );
+
+        return;
+    }
+
+    const [
+        name,
+        trigger,
+        mode,
+        response,
+        priorityText,
+        caseText,
+        cooldownText
+    ] = fields;
+
+    const priority = parsePriority(priorityText);
+    const caseSensitive = parseBoolean(caseText);
+    const cooldownSeconds = parseCooldown(cooldownText);
+
+    if (
+        !validRuleFields(name, trigger, mode, response) ||
+        priority === null ||
+        caseSensitive === null ||
+        cooldownSeconds === null
+    ) {
+        await sendText(
+            message.chat.id,
+            '❌ Invalid rule data.\n\n' +
+            'Valid modes: exact, contains, starts_with, ends_with, regex, any\n' +
+            'Priority: -100000 to 100000\n' +
+            'Case Sensitive: true or false\n' +
+            'Cooldown: 0 to 86400 seconds'
+        );
+
+        return;
+    }
+
+    await db.insert(rules).values({
+        name,
+        triggerText: trigger,
+        matchMode: mode,
+        responseText: response,
+        priority,
+        caseSensitive,
+        cooldownSeconds,
+        enabled: true
+    }).run();
+
+    await sendText(
+        message.chat.id,
+        `✅ Rule created successfully!\n\n` +
+        `Name: ${name}\n` +
+        `Trigger: ${trigger}\n` +
+        `Mode: ${mode}\n` +
+        `Priority: ${priority}\n` +
+        `Case Sensitive: ${caseSensitive ? 'Yes' : 'No'}\n` +
+        `Cooldown: ${cooldownSeconds}s`
+    );
+}
+
+// --------------------------------------------------
+// Edit Rule
+// --------------------------------------------------
+
+async function handleEditRule(message, argumentText) {
+    const fields = parsePipeFields(argumentText);
+
+    if (fields.length !== 8) {
+        await sendText(
+            message.chat.id,
+            '❌ Invalid format.\n\n' +
+            'Usage:\n' +
+            '/edit_rule ID | name | trigger | mode | response | priority | case_sensitive | cooldown\n\n' +
+            'Example:\n' +
+            '/edit_rule 1 | Greeting | hi | contains | Hello there! | 20 | false | 60'
+        );
+
+        return;
+    }
+
+    const [
+        idText,
+        name,
+        trigger,
+        mode,
+        response,
+        priorityText,
+        caseText,
+        cooldownText
+    ] = fields;
+
+    const id = parseId(idText);
+    const priority = parsePriority(priorityText);
+    const caseSensitive = parseBoolean(caseText);
+    const cooldownSeconds = parseCooldown(cooldownText);
+
+    if (
+        id === null ||
+        !validRuleFields(name, trigger, mode, response) ||
+        priority === null ||
+        caseSensitive === null ||
+        cooldownSeconds === null
+    ) {
+        await sendText(
+            message.chat.id,
+            '❌ Invalid rule data.'
+        );
+
+        return;
+    }
+
+    const existing = await db
+        .select()
+        .from(rules)
+        .where(eq(rules.id, id))
+        .limit(1)
+        .all();
+
+    if (!existing.length) {
+        await sendText(
+            message.chat.id,
+            `❌ Rule #${id} not found.`
+        );
+
+        return;
+    }
+
+    await db
+        .update(rules)
+        .set({
+            name,
+            triggerText: trigger,
+            matchMode: mode,
+            responseText: response,
+            priority,
+            caseSensitive,
+            cooldownSeconds,
+            lastTriggeredAt: null,
+            updatedAt: new Date()
+        })
+        .where(eq(rules.id, id))
+        .run();
+
+    await sendText(
+        message.chat.id,
+        `✅ Rule #${id} updated successfully.\n` +
+        `Cooldown: ${cooldownSeconds}s`
+    );
+}
+
+// --------------------------------------------------
+// Delete Rule
+// --------------------------------------------------
+
+async function handleDeleteRule(message, argumentText) {
+    const id = parseId(argumentText);
+
+    if (id === null) {
+        await sendText(
+            message.chat.id,
+            'Usage:\n/delete_rule ID\n\nExample:\n/delete_rule 5'
+        );
+
+        return;
+    }
+
+    const existing = await db
+        .select()
+        .from(rules)
+        .where(eq(rules.id, id))
+        .limit(1)
+        .all();
+
+    if (!existing.length) {
+        await sendText(
+            message.chat.id,
+            `❌ Rule #${id} not found.`
+        );
+
+        return;
+    }
+
+    await db
+        .delete(rules)
+        .where(eq(rules.id, id))
+        .run();
+
+    await sendText(
+        message.chat.id,
+        `🗑️ Rule #${id} deleted successfully.`
+    );
+}
+
+// --------------------------------------------------
+// Toggle Rule
+// --------------------------------------------------
+
+async function handleToggleRule(message, argumentText) {
+    const id = parseId(argumentText);
+
+    if (id === null) {
+        await sendText(
+            message.chat.id,
+            'Usage:\n/toggle_rule ID\n\nExample:\n/toggle_rule 5'
+        );
+
+        return;
+    }
+
+    const existing = await db
+        .select()
+        .from(rules)
+        .where(eq(rules.id, id))
+        .limit(1)
+        .all();
+
+    if (!existing.length) {
+        await sendText(
+            message.chat.id,
+            `❌ Rule #${id} not found.`
+        );
+
+        return;
+    }
+
+    const newStatus = !existing[0].enabled;
+
+    await db
+        .update(rules)
+        .set({
+            enabled: newStatus,
+            updatedAt: new Date()
+        })
+        .where(eq(rules.id, id))
+        .run();
+
+    await sendText(
+        message.chat.id,
+        `${newStatus ? '🟢 Rule enabled' : '🔴 Rule disabled'}\n\n` +
+        `Rule: #${id} - ${existing[0].name}`
+    );
+}
+
+// --------------------------------------------------
+// Test Rule
+// --------------------------------------------------
+
+async function handleTestRule(message, argumentText) {
+    const fields = parsePipeFields(argumentText);
+
+    if (fields.length !== 2 || !fields[1]) {
+        await sendText(
+            message.chat.id,
+            'Usage:\n/test_rule ID | sample message\n\n' +
+            'Example:\n/test_rule 1 | hello there'
+        );
+
+        return;
+    }
+
+    const id = parseId(fields[0]);
+    const sample = fields[1];
+
+    if (id === null || sample.length > 4096) {
+        await sendText(
+            message.chat.id,
+            '❌ Invalid rule ID or test message.'
+        );
+
+        return;
+    }
+
+    const found = await db
+        .select()
+        .from(rules)
+        .where(eq(rules.id, id))
+        .limit(1)
+        .all();
+
+    if (!found.length) {
+        await sendText(
+            message.chat.id,
+            `❌ Rule #${id} not found.`
+        );
+
+        return;
+    }
+
+    const rule = found[0];
+    const result = matchRule(rule, sample);
+
+    let output =
+        `🧪 Rule Test Result\n` +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `Rule: #${id} - ${rule.name}\n` +
+        `Mode: ${rule.matchMode}\n` +
+        `Sample: ${sample}\n\n`;
+
+    if (result.matched) {
+        output += '✅ MATCHED';
+
+        if (result.match) {
+            output += `\nMatched Text: ${result.match}`;
+        }
+
+        if (result.captures?.length) {
+            output += '\nCaptures:';
+
+            result.captures.forEach((value, index) => {
+                output += `\n${index + 1}: ${value}`;
+            });
+        }
+
+        output += `\n\nConfigured Response:\n${rule.responseText}`;
+    } else {
+        output += '❌ NOT MATCHED';
+
+        if (result.error) {
+            output += `\nReason: ${result.error}`;
+        }
+    }
+
+    await sendText(message.chat.id, output);
+}
+
+// --------------------------------------------------
+// Regex Test
+// --------------------------------------------------
+
+async function handleRegexTest(message, argumentText) {
+    const fields = parsePipeFields(argumentText);
+
+    if (
+        fields.length < 1 ||
+        fields.length > 2 ||
+        !fields[0]
+    ) {
+        await sendText(
+            message.chat.id,
+            '🧪 Regex Test\n\n' +
+            'Usage:\n' +
+            '/regex_test pattern\n' +
+            '/regex_test pattern | sample message\n\n' +
+            'Examples:\n' +
+            '/regex_test ^hello$\n' +
+            '/regex_test (hello) | hello there'
+        );
+
+        return;
+    }
+
+    const pattern = fields[0];
+    const sample = fields[1];
+
+    const validation = validateSafeRegex(pattern);
+
+    if (!validation.valid) {
+        await sendText(
+            message.chat.id,
+            '❌ Invalid or unsafe Regex\n\n' +
+            `Pattern: ${pattern}\n` +
+            `Reason: ${validation.error}`
+        );
+
+        return;
+    }
+
+    let output =
+        '🧪 Regex Validation Result\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        'Status: ✅ VALID\n' +
+        `Pattern: ${pattern}\n`;
+
+    if (sample === undefined) {
+        output +=
+            '\nRegex syntax validation successful.\n' +
+            'To test matching, provide a sample message:\n\n' +
+            `/regex_test ${pattern} | sample message`;
+
+        await sendText(message.chat.id, output);
+        return;
+    }
+
+    if (!sample || sample.length > 4096) {
+        await sendText(
+            message.chat.id,
+            '❌ Sample message must contain 1–4096 characters.'
+        );
+
+        return;
+    }
+
+    const result = matchRule(
+        {
+            matchMode: 'regex',
+            triggerText: pattern,
+            caseSensitive: false
+        },
+        sample
+    );
+
+    output +=
+        `Sample: ${sample}\n\n` +
+        `Result: ${result.matched ? '✅ MATCHED' : '❌ NOT MATCHED'}`;
+
+    if (result.error) {
+        output += `\nReason: ${result.error}`;
+    }
+
+    if (result.matched) {
+        output += `\nMatched Text: ${result.match}`;
+
+        if (result.captures?.length) {
+            output += '\n\nCapture Groups:';
+
+            result.captures.forEach((value, index) => {
+                output += `\n${index + 1}: ${value ?? '(empty)'}`;
+            });
+        }
+    }
+
+    await sendText(message.chat.id, output);
+}
+
+// --------------------------------------------------
+// Statistics
+// --------------------------------------------------
+
+async function handleStats(message) {
+    try {
+        const allRules = await db
+            .select()
+            .from(rules)
+            .all();
+
+        const recentLogs = await db
+            .select()
+            .from(activityLogs)
+            .orderBy(desc(activityLogs.createdAt))
+            .limit(100)
+            .all();
+
+        const totalRules = allRules.length;
+
+        const enabledRules = allRules.filter(
+            rule => rule.enabled
+        ).length;
+
+        const disabledRules = totalRules - enabledRules;
+
+        const eventCounts = {};
+
+        for (const log of recentLogs) {
+            const event = String(log.event || 'unknown');
+
+            eventCounts[event] =
+                (eventCounts[event] || 0) + 1;
+        }
+
+        let output =
+            '📊 Bot Statistics\n' +
+            '━━━━━━━━━━━━━━━━━━\n\n' +
+
+            '📋 Rules\n' +
+            `Total: ${totalRules}\n` +
+            `Enabled: ${enabledRules}\n` +
+            `Disabled: ${disabledRules}\n\n` +
+
+            '📝 Recent Activity\n' +
+            `Records: ${recentLogs.length}` +
+            ' (latest 100 maximum)\n';
+
+        const events = Object.entries(eventCounts)
+            .sort((a, b) => b[1] - a[1]);
+
+        if (events.length > 0) {
+            output += '\nEvent Breakdown:\n';
+
+            for (const [event, count] of events) {
+                output += `• ${event}: ${count}\n`;
+            }
+        } else {
+            output += '\nNo activity recorded yet.\n';
+        }
+
+        await sendText(message.chat.id, output);
+
+    } catch (error) {
+        await sendText(
+            message.chat.id,
+            '❌ Unable to retrieve bot statistics.'
+        );
+    }
+}
+
+// --------------------------------------------------
+// Settings Manager
+// --------------------------------------------------
+
+async function handleSettings(message, argumentText) {
+    const fields = parsePipeFields(argumentText);
+    const action = (fields[0] || 'list').toLowerCase();
+
+    try {
+        // List all settings
+        if (action === 'list') {
+            const settings = await db
+                .select()
+                .from(appSettings)
+                .all();
+
+            if (settings.length === 0) {
+                await sendText(
+                    message.chat.id,
+                    '⚙️ No settings configured yet.'
+                );
+
+                return;
+            }
+
+            let output =
+                '⚙️ Bot Settings\n' +
+                '━━━━━━━━━━━━━━━━━━\n\n';
+
+            for (const setting of settings) {
+                output +=
+                    `🔹 ${setting.key}\n` +
+                    `Value: ${JSON.stringify(setting.value)}\n\n`;
+            }
+
+            await sendText(message.chat.id, output);
+            return;
+        }
+
+        // Get a setting
+        if (action === 'get') {
+            const key = fields[1];
+
+            if (!key) {
+                await sendText(
+                    message.chat.id,
+                    'Usage:\n/settings get | key'
+                );
+
+                return;
+            }
+
+            const setting = await db
+                .select()
+                .from(appSettings)
+                .where(eq(appSettings.key, key))
+                .get();
+
+            if (!setting) {
+                await sendText(
+                    message.chat.id,
+                    `❌ Setting not found: ${key}`
+                );
+
+                return;
+            }
+
+            await sendText(
+                message.chat.id,
+                `⚙️ Setting: ${key}\n\n` +
+                `Value: ${JSON.stringify(setting.value)}`
+            );
+
+            return;
+        }
+
+        // Create or update a setting
+        if (action === 'set') {
+            const key = fields[1];
+            const rawValue = fields[2];
+
+            if (
+                fields.length !== 3 ||
+                !key ||
+                key.length > 100 ||
+                rawValue === undefined ||
+                rawValue.length > 3000
+            ) {
+                await sendText(
+                    message.chat.id,
+                    'Usage:\n/settings set | key | JSON value\n\n' +
+                    'Example:\n' +
+                    '/settings set | welcome_enabled | true'
+                );
+
+                return;
+            }
+
+            let value;
+
+            try {
+                value = JSON.parse(rawValue);
+            } catch {
+                await sendText(
+                    message.chat.id,
+                    '❌ Invalid JSON value.\n\n' +
+                    'Examples: true, 100, "hello", {"mode":"auto"}'
+                );
+
+                return;
+            }
+
+            const existing = await db
+                .select()
+                .from(appSettings)
+                .where(eq(appSettings.key, key))
+                .get();
+
+            if (existing) {
+                await db
+                    .update(appSettings)
+                    .set({
+                        value,
+                        updatedAt: new Date()
+                    })
+                    .where(eq(appSettings.key, key))
+                    .run();
+            } else {
+                await db
+                    .insert(appSettings)
+                    .values({
+                        key,
+                        value,
+                        updatedAt: new Date()
+                    })
+                    .run();
+            }
+
+            await sendText(
+                message.chat.id,
+                `✅ Setting ${existing ? 'updated' : 'created'}.\n\n` +
+                `Key: ${key}\n` +
+                `Value: ${JSON.stringify(value)}`
+            );
+
+            return;
+        }
+
+        // Delete a setting
+        if (action === 'delete') {
+            const key = fields[1];
+
+            if (!key) {
+                await sendText(
+                    message.chat.id,
+                    'Usage:\n/settings delete | key'
+                );
+
+                return;
+            }
+
+            const existing = await db
+                .select()
+                .from(appSettings)
+                .where(eq(appSettings.key, key))
+                .get();
+
+            if (!existing) {
+                await sendText(
+                    message.chat.id,
+                    `❌ Setting not found: ${key}`
+                );
+
+                return;
+            }
+
+            await db
+                .delete(appSettings)
+                .where(eq(appSettings.key, key))
+                .run();
+
+            await sendText(
+                message.chat.id,
+                `✅ Setting deleted: ${key}`
+            );
+
+            return;
+        }
+
+        await sendText(
+            message.chat.id,
+            '⚙️ Settings Commands\n\n' +
+            '/settings - List settings\n' +
+            '/settings get | key\n' +
+            '/settings set | key | JSON value\n' +
+            '/settings delete | key'
+        );
+
+    } catch (error) {
+        await sendText(
+            message.chat.id,
+            '❌ Unable to process settings.'
+        );
+    }
+}
+
+
+// --------------------------------------------------
+// Backup / Restore
+// --------------------------------------------------
+
+async function handleBackup(message) {
+    const [
+        allRules,
+        allCommands,
+        allSettings
+    ] = await Promise.all([
+        db.select().from(rules).all(),
+        db.select().from(customCommands).all(),
+        db.select().from(appSettings).all()
+    ]);
+
+    const backup = {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        exportedAt: new Date().toISOString(),
+        included: [
+            'rules',
+            'customCommands',
+            'appSettings'
+        ],
+        note: 'Activity logs are not included in this backup.',
+        data: {
+            rules: allRules,
+            customCommands: allCommands,
+            appSettings: allSettings
+        }
+    };
+
+    const json = JSON.stringify(backup, null, 2);
+    const bytes = new TextEncoder().encode(json);
+
+    if (bytes.byteLength > MAX_RESTORE_FILE_BYTES) {
+        await sendText(
+            message.chat.id,
+            '❌ Backup is larger than the 20 MB restore limit.'
+        );
+
+        return;
+    }
+
+    await api.sendDocument({
+        chat_id: message.chat.id,
+        document: new InputFile(
+            bytes,
+            'chat-automation-backup.json',
+            { type: 'application/json' }
+        ),
+        caption:
+            '✅ Chat Automation backup\n' +
+            `Rules: ${allRules.length}\n` +
+            `Custom commands: ${allCommands.length}\n` +
+            `Settings: ${allSettings.length}\n` +
+            'Activity logs are not included.'
+    });
+}
+
+async function handleRestore(message) {
+    if (!message.document) {
+        await sendText(
+            message.chat.id,
+            '♻️ Restore backup\n\n' +
+            'Attach your Chat Automation backup JSON file and use /restore as its caption.\n\n' +
+            'Example: select the JSON file, then write /restore in the caption field.'
+        );
+
+        return;
+    }
+
+    await handleRestoreDocument(message);
+}
+
+// --------------------------------------------------
+// Backup Validation
+// --------------------------------------------------
+
+function isPlainObject(value) {
+    return value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value);
+}
+
+
+function validateBackup(backup) {
+    if (
+        !isPlainObject(backup) ||
+        backup.format !== BACKUP_FORMAT ||
+        backup.version !== BACKUP_VERSION ||
+        !isPlainObject(backup.data)
+    ) {
+        return 'Unsupported or invalid backup format.';
+    }
+
+    const {
+        rules: backupRules,
+        customCommands: backupCommands,
+        appSettings: backupSettings
+    } = backup.data;
+
+    if (
+        !Array.isArray(backupRules) ||
+        !Array.isArray(backupCommands) ||
+        !Array.isArray(backupSettings)
+    ) {
+        return 'Backup is missing one or more required data arrays.';
+    }
+
+    if (
+        backupRules.length > 5000 ||
+        backupCommands.length > 5000 ||
+        backupSettings.length > 5000
+    ) {
+        return 'Backup contains too many records.';
+    }
+
+    // Validate automation rules
+    for (const rule of backupRules) {
+        if (
+            !isPlainObject(rule) ||
+            typeof rule.name !== 'string' ||
+            !rule.name.trim() ||
+            rule.name.length > 100 ||
+            typeof rule.triggerText !== 'string' ||
+            !rule.triggerText ||
+            rule.triggerText.length > 500 ||
+            !VALID_MODES.includes(rule.matchMode) ||
+            typeof rule.responseText !== 'string' ||
+            !rule.responseText ||
+            rule.responseText.length > 4000
+        ) {
+            return 'Backup contains an invalid automation rule.';
+        }
+
+        if (
+            rule.caseSensitive !== undefined &&
+            typeof rule.caseSensitive !== 'boolean'
+        ) {
+            return 'Backup contains an invalid caseSensitive value.';
+        }
+
+        if (
+            rule.enabled !== undefined &&
+            typeof rule.enabled !== 'boolean'
+        ) {
+            return 'Backup contains an invalid enabled value.';
+        }
+
+        if (
+            rule.priority !== undefined &&
+            (
+                !Number.isSafeInteger(rule.priority) ||
+                rule.priority < -100000 ||
+                rule.priority > 100000
+            )
+        ) {
+            return 'Backup contains an invalid rule priority.';
+        }
+
+        if (
+            rule.cooldownSeconds !== undefined &&
+            (
+                !Number.isSafeInteger(rule.cooldownSeconds) ||
+                rule.cooldownSeconds < 0 ||
+                rule.cooldownSeconds > 86400
+            )
+        ) {
+            return 'Backup contains an invalid rule cooldown.';
+        }
+
+        for (const field of ['chatId', 'userId']) {
+            if (
+                rule[field] !== undefined &&
+                rule[field] !== null &&
+                !Number.isSafeInteger(rule[field])
+            ) {
+                return `Backup contains an invalid rule ${field}.`;
+            }
+        }
+
+        if (rule.matchMode === 'regex') {
+            const result = validateSafeRegex(rule.triggerText);
+
+            if (!result.valid) {
+                return `Backup contains an invalid Regex rule: ${rule.name}`;
+            }
+        }
+    }
+
+    // Validate custom commands
+    for (const command of backupCommands) {
+        if (
+            !isPlainObject(command) ||
+            typeof command.command !== 'string' ||
+            !command.command.trim() ||
+            command.command.length > 64 ||
+            typeof command.responseText !== 'string' ||
+            !command.responseText ||
+            command.responseText.length > 4000
+        ) {
+            return 'Backup contains an invalid custom command.';
+        }
+
+        if (
+            command.description !== undefined &&
+            command.description !== null &&
+            (
+                typeof command.description !== 'string' ||
+                command.description.length > 500
+            )
+        ) {
+            return 'Backup contains an invalid command description.';
+        }
+
+        if (
+            command.enabled !== undefined &&
+            typeof command.enabled !== 'boolean'
+        ) {
+            return 'Backup contains an invalid command status.';
+        }
+    }
+
+    // Validate application settings
+    for (const setting of backupSettings) {
+        if (
+            !isPlainObject(setting) ||
+            typeof setting.key !== 'string' ||
+            !setting.key.trim() ||
+            setting.key.length > 100 ||
+            !Object.prototype.hasOwnProperty.call(setting, 'value')
+        ) {
+            return 'Backup contains an invalid setting.';
+        }
+    }
+
+    return null;
+}
+// --------------------------------------------------
+// Duplicate Rule Detection
+// --------------------------------------------------
+
+
+function ruleSignature(rule) {
+    return JSON.stringify([
+        rule.name,
+        rule.triggerText,
+        rule.matchMode,
+        rule.caseSensitive ?? false,
+        rule.responseText,
+        rule.enabled !== false,
+        rule.priority ?? 0,
+        rule.cooldownSeconds ?? 0,
+        rule.chatId ?? null,
+        rule.userId ?? null
+    ]);
+}
+
+// --------------------------------------------------
+// Restore Backup Document
+// --------------------------------------------------
+
+async function handleRestoreDocument(message) {
+    const document = message.document;
+
+    if (!document?.file_id) {
+        await sendText(
+            message.chat.id,
+            '❌ No valid backup document was attached.'
+        );
+
+        return;
+    }
+
+    if (
+        Number.isFinite(Number(document.file_size)) &&
+        Number(document.file_size) > MAX_RESTORE_FILE_BYTES
+    ) {
+        await sendText(
+            message.chat.id,
+            '❌ Backup file is too large. Maximum restore size is 20 MB.'
+        );
+
+        return;
+    }
+
+    const bytes = await api.getFileContent(document.file_id);
+
+    if (bytes.byteLength > MAX_RESTORE_FILE_BYTES) {
+        await sendText(
+            message.chat.id,
+            '❌ Backup file is too large. Maximum restore size is 20 MB.'
+        );
+
+        return;
+    }
+
+    let backup;
+
+    try {
+        const json = new TextDecoder(
+            'utf-8',
+            { fatal: true }
+        ).decode(bytes);
+
+        backup = JSON.parse(json);
+
+    } catch (error) {
+        await sendText(
+            message.chat.id,
+            '❌ Could not read this file as valid UTF-8 JSON.'
+        );
+
+        return;
+    }
+
+    const validationError = validateBackup(backup);
+
+    if (validationError) {
+        await sendText(
+            message.chat.id,
+            `❌ Restore rejected: ${validationError}`
+        );
+
+        return;
+    }
+
+    const [
+        existingRules,
+        existingCommands,
+        existingSettings
+    ] = await Promise.all([
+        db.select().from(rules).all(),
+        db.select().from(customCommands).all(),
+        db.select().from(appSettings).all()
+    ]);
+
+    const knownRuleSignatures = new Set(
+        existingRules.map(ruleSignature)
+    );
+
+    const knownCommands = new Map(
+        existingCommands.map(item => [item.command, item])
+    );
+
+    const knownSettings = new Map(
+        existingSettings.map(item => [item.key, item])
+    );
+
+    let rulesAdded = 0;
+    let rulesSkipped = 0;
+
+    let commandsAdded = 0;
+    let commandsUpdated = 0;
+
+    let settingsAdded = 0;
+    let settingsUpdated = 0;
+
+    // ----------------------------------------------
+    // Restore Rules
+    // ----------------------------------------------
+
+    for (const rule of backup.data.rules) {
+        const signature = ruleSignature(rule);
+
+        if (knownRuleSignatures.has(signature)) {
+            rulesSkipped++;
+            continue;
+        }
+
+        await db.insert(rules).values({
+            name: rule.name,
+            triggerText: rule.triggerText,
+            matchMode: rule.matchMode,
+            caseSensitive: Boolean(rule.caseSensitive),
+            responseText: rule.responseText,
+            enabled: rule.enabled !== false,
+
+            priority: Number.isFinite(Number(rule.priority))
+                ? Number(rule.priority)
+                : 0,
+
+            cooldownSeconds: Number.isFinite(Number(rule.cooldownSeconds))
+                ? Math.max(
+                    0,
+                    Math.min(86400, Number(rule.cooldownSeconds))
+                )
+                : 0,
+
+            lastTriggeredAt: null,
+            chatId: rule.chatId ?? null,
+            userId: rule.userId ?? null
+        }).run();
+
+        knownRuleSignatures.add(signature);
+        rulesAdded++;
+    }
+
+    // ----------------------------------------------
+    // Restore Custom Commands
+    // ----------------------------------------------
+
+    for (const command of backup.data.customCommands) {
+        const existing = knownCommands.get(command.command);
+
+        if (existing?.id) {
+            await db.update(customCommands)
+                .set({
+                    description: command.description ?? null,
+                    responseText: command.responseText,
+                    enabled: command.enabled !== false
+                })
+                .where(eq(customCommands.id, existing.id))
+                .run();
+
+            commandsUpdated++;
+
+        } else if (knownCommands.has(command.command)) {
+            // Ignore duplicate command entries inside the backup.
+            continue;
+
+        } else {
+            await db.insert(customCommands).values({
+                command: command.command,
+                description: command.description ?? null,
+                responseText: command.responseText,
+                enabled: command.enabled !== false
+            }).run();
+
+            knownCommands.set(
+                command.command,
+                { command: command.command }
+            );
+
+            commandsAdded++;
+        }
+    }
+
+    // ----------------------------------------------
+    // Restore Settings
+    // ----------------------------------------------
+
+    for (const setting of backup.data.appSettings) {
+        const existing = knownSettings.get(setting.key);
+
+        if (existing) {
+            await db.update(appSettings)
+                .set({
+                    value: setting.value,
+                    updatedAt: new Date()
+                })
+                .where(eq(appSettings.key, setting.key))
+                .run();
+
+            settingsUpdated++;
+
+        } else {
+            await db.insert(appSettings).values({
+                key: setting.key,
+                value: setting.value,
+                updatedAt: new Date()
+            }).run();
+
+            knownSettings.set(
+                setting.key,
+                { key: setting.key }
+            );
+
+            settingsAdded++;
+        }
+    }
+
+    // ----------------------------------------------
+    // Restore Summary
+    // ----------------------------------------------
+
+    await sendText(
+        message.chat.id,
+
+        '✅ Backup restore completed (merge mode).\n\n' +
+
+        `Rules added: ${rulesAdded}\n` +
+        `Rules skipped as duplicates: ${rulesSkipped}\n` +
+
+        `Custom commands added: ${commandsAdded}\n` +
+        `Custom commands updated: ${commandsUpdated}\n` +
+
+        `Settings added: ${settingsAdded}\n` +
+        `Settings updated: ${settingsUpdated}\n\n` +
+
+        'Existing records were not deleted. ' +
+        'Activity logs were not restored.'
+    );
+}
+
+// --------------------------------------------------
+// Main Command Processor
+// --------------------------------------------------
+
+export async function processCommand(message) {
+    if (!message?.chat?.id) {
+        return false;
+    }
+
+    if (message.from?.is_bot) {
+        return false;
+    }
+
+    const commandText = typeof message.text === 'string'
+        ? message.text
+        : (
+            typeof message.caption === 'string'
+                ? message.caption
+                : ''
+        );
+
+    const parsed = parseCommand(commandText);
+
+    if (!parsed) {
+        return false;
+    }
+
+    const {
+        command,
+        argumentText
+    } = parsed;
+
+    // ----------------------------------------------
+    // Public Commands
+    // ----------------------------------------------
+
+    if (PUBLIC_COMMANDS.has(command)) {
+        try {
+            switch (command) {
+                case 'start':
+                    await handleStart(message);
+                    return true;
+
+                case 'help':
+                    await handleHelp(message);
+                    return true;
+
+                case 'menu':
+                    await handleMenu(message);
+                    return true;
+            }
+
+        } catch (error) {
+            console.error(
+                'Public command error:',
+                error
+            );
+
+            return true;
+        }
+    }
+
+    // ----------------------------------------------
+    // Ignore Unknown Commands
+    // ----------------------------------------------
+
+    if (!ADMIN_COMMANDS.has(command)) {
+        return false;
+    }
+
+    // ----------------------------------------------
+    // Admin Authentication
+    // ----------------------------------------------
+
+    if (!isAdminMessage(message)) {
+        await sendText(
+            message.chat.id,
+            '⛔ Admin access required.'
+        );
+
+        return true;
+    }
+
+    // ----------------------------------------------
+    // Admin Command Dispatcher
+    // ----------------------------------------------
+
+    try {
+        switch (command) {
+            case 'rules':
+                await handleRules(message);
+                return true;
+
+            case 'create_rule':
+                await handleCreateRule(message, argumentText);
+                return true;
+
+            case 'edit_rule':
+                await handleEditRule(message, argumentText);
+                return true;
+
+            case 'delete_rule':
+                await handleDeleteRule(message, argumentText);
+                return true;
+
+            case 'toggle_rule':
+                await handleToggleRule(message, argumentText);
+                return true;
+
+            case 'test_rule':
+                await handleTestRule(message, argumentText);
+                return true;
+
+            case 'regex_test':
+                await handleRegexTest(message, argumentText);
+                return true;
+
+            case 'stats':
+                await handleStats(message);
+                return true;
+
+            case 'settings':
+                await handleSettings(message, argumentText);
+                return true;
+
+            case 'backup':
+                await handleBackup(message);
+                return true;
+
+            case 'restore':
+                await handleRestore(message);
+                return true;
+
+            default:
+                return false;
+        }
+
+    } catch (error) {
+        console.error(
+            'Command engine error:',
+            error
+        );
+
+        try {
+            await sendText(
+                message.chat.id,
+                '⚠️ Something went wrong while processing this command.'
+            );
+
+        } catch (sendError) {
+            console.error(
+                'Command error response failed:',
+                sendError
+            );
+        }
+
+        return true;
+    }
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\lib\matcher.js ==========
+
+
+const VALID_MODES = new Set([
+    'exact',
+    'contains',
+    'starts_with',
+    'ends_with',
+    'regex',
+    'any'
+]);
+
+const MAX_REGEX_LENGTH = 200;
+const MAX_MESSAGE_LENGTH = 4096;
+
+// ==================================================
+// Safe Regex Validator
+// ==================================================
+
+export function validateSafeRegex(pattern) {
+    if (typeof pattern !== 'string' || !pattern.length) {
+        return {
+            valid: false,
+            error: 'Regex pattern cannot be empty.'
+        };
+    }
+
+    if (pattern.length > MAX_REGEX_LENGTH) {
+        return {
+            valid: false,
+            error: `Regex cannot exceed ${MAX_REGEX_LENGTH} characters.`
+        };
+    }
+
+    let inClass = false;
+    let escaped = false;
+    let groupDepth = 0;
+    let quantifierCount = 0;
+
+    for (let i = 0; i < pattern.length; i++) {
+        const char = pattern[i];
+
+        if (escaped) {
+            if (/[0-9k]/.test(char)) {
+                return {
+                    valid: false,
+                    error: 'Backreferences are not allowed.'
+                };
+            }
+
+            if (!/[dDsSwWbB.^$*+?{}()[\]|\\/\\-]/.test(char)) {
+                return {
+                    valid: false,
+                    error: `Unsupported escape sequence: \\${char}`
+                };
+            }
+
+            escaped = false;
+            continue;
+        }
+
+        if (char === '\\') {
+            escaped = true;
+            continue;
+        }
+
+        if (inClass) {
+            if (char === ']') {
+                inClass = false;
+            }
+            continue;
+        }
+
+        if (char === '[') {
+            inClass = true;
+            continue;
+        }
+
+        if (char === ']') {
+            return {
+                valid: false,
+                error: 'Unexpected closing character class.'
+            };
+        }
+
+        if (char === '(') {
+            // Only ordinary capturing groups are supported.
+            if (pattern[i + 1] === '?') {
+                return {
+                    valid: false,
+                    error: 'Lookarounds and special groups are not allowed.'
+                };
+            }
+
+            groupDepth++;
+            continue;
+        }
+
+        if (char === ')') {
+            if (groupDepth <= 0) {
+                return {
+                    valid: false,
+                    error: 'Unmatched closing parenthesis.'
+                };
+            }
+
+            groupDepth--;
+            continue;
+        }
+
+        if (char === '|') {
+            return {
+                valid: false,
+                error: 'Alternation is not allowed in safe Regex.'
+            };
+        }
+
+        if (char === '*' || char === '+' || char === '?') {
+            quantifierCount++;
+
+            if (
+                i === 0 ||
+                '^(|'.includes(pattern[i - 1]) ||
+                pattern[i - 1] === '['
+            ) {
+                return {
+                    valid: false,
+                    error: 'Quantifier has no preceding expression.'
+                };
+            }
+
+            if (quantifierCount > 1) {
+                return {
+                    valid: false,
+                    error: 'Only one quantifier is allowed.'
+                };
+            }
+
+            continue;
+        }
+
+        if (char === '{') {
+            const remaining = pattern.slice(i);
+            const bounded = remaining.match(
+                /^\{(\d+)(?:,(\d*))?\}/
+            );
+
+            if (!bounded) {
+                return {
+                    valid: false,
+                    error: 'Invalid bounded quantifier.'
+                };
+            }
+
+            const min = Number(bounded[1]);
+            const max = bounded[2] === undefined || bounded[2] === ''
+                ? min
+                : Number(bounded[2]);
+
+            if (
+                !Number.isInteger(min) ||
+                !Number.isInteger(max) ||
+                min > max ||
+                max > 100
+            ) {
+                return {
+                    valid: false,
+                    error: 'Quantifier range must be between 0 and 100.'
+                };
+            }
+
+            if (
+                i === 0 ||
+                '^(|'.includes(pattern[i - 1])
+            ) {
+                return {
+                    valid: false,
+                    error: 'Quantifier has no preceding expression.'
+                };
+            }
+
+            quantifierCount++;
+
+            if (quantifierCount > 1) {
+                return {
+                    valid: false,
+                    error: 'Only one quantifier is allowed.'
+                };
+            }
+
+            i += bounded[0].length - 1;
+            continue;
+        }
+
+        if (char === '}') {
+            return {
+                valid: false,
+                error: 'Unexpected closing quantifier brace.'
+            };
+        }
+    }
+
+    if (escaped) {
+        return {
+            valid: false,
+            error: 'Regex cannot end with an escape character.'
+        };
+    }
+
+    if (inClass) {
+        return {
+            valid: false,
+            error: 'Unclosed character class.'
+        };
+    }
+
+    if (groupDepth !== 0) {
+        return {
+            valid: false,
+            error: 'Unclosed capturing group.'
+        };
+    }
+
+    try {
+        new RegExp(pattern, 'i');
+    } catch (error) {
+        return {
+            valid: false,
+            error: 'Invalid Regex syntax.'
+        };
+    }
+
+    return {
+        valid: true,
+        error: null
+    };
+}
+
+// ==================================================
+// Rule Matcher
+// ==================================================
+
+export function matchRule(rule, messageText) {
+    if (!rule || typeof rule !== 'object') {
+        return {
+            matched: false,
+            captures: [],
+            error: 'Invalid rule.'
+        };
+    }
+
+    if (
+        typeof messageText !== 'string' ||
+        !messageText.length
+    ) {
+        return {
+            matched: false,
+            captures: [],
+            error: 'Message is empty or invalid.'
+        };
+    }
+
+    if (messageText.length > MAX_MESSAGE_LENGTH) {
+        return {
+            matched: false,
+            captures: [],
+            error: 'Message exceeds maximum allowed length.'
+        };
+    }
+
+    const mode = rule.matchMode;
+    const trigger = String(rule.triggerText ?? '');
+
+    if (!VALID_MODES.has(mode)) {
+        return {
+            matched: false,
+            captures: [],
+            error: 'Unsupported match mode.'
+        };
+    }
+
+    const caseSensitive = rule.caseSensitive === true;
+
+    const source = caseSensitive
+        ? messageText
+        : messageText.toLowerCase();
+
+    const target = caseSensitive
+        ? trigger
+        : trigger.toLowerCase();
+
+    // --------------------------------------------------
+    // Match: ANY
+    // --------------------------------------------------
+
+    if (mode === 'any') {
+        return {
+            matched: true,
+            match: messageText,
+            captures: []
+        };
+    }
+
+    if (!trigger.length) {
+        return {
+            matched: false,
+            captures: [],
+            error: 'Trigger cannot be empty.'
+        };
+    }
+
+    // --------------------------------------------------
+    // Match: EXACT
+    // --------------------------------------------------
+
+    if (mode === 'exact') {
+        const matched = source === target;
+
+        return {
+            matched,
+            match: matched ? messageText : null,
+            captures: []
+        };
+    }
+
+    // --------------------------------------------------
+    // Match: CONTAINS
+    // --------------------------------------------------
+
+    if (mode === 'contains') {
+        const index = source.indexOf(target);
+        const matched = index !== -1;
+
+        return {
+            matched,
+            match: matched
+                ? messageText.slice(index, index + trigger.length)
+                : null,
+            captures: []
+        };
+    }
+
+    // --------------------------------------------------
+    // Match: STARTS WITH
+    // --------------------------------------------------
+
+    if (mode === 'starts_with') {
+        const matched = source.startsWith(target);
+
+        return {
+            matched,
+            match: matched ? messageText.slice(0, trigger.length) : null,
+            captures: []
+        };
+    }
+
+    // --------------------------------------------------
+    // Match: ENDS WITH
+    // --------------------------------------------------
+
+    if (mode === 'ends_with') {
+        const matched = source.endsWith(target);
+
+        return {
+            matched,
+            match: matched ? messageText.slice(-trigger.length) : null,
+            captures: []
+        };
+    }
+
+    // --------------------------------------------------
+    // Match: REGEX
+    // --------------------------------------------------
+
+    if (mode === 'regex') {
+        const validation = validateSafeRegex(trigger);
+
+        if (!validation.valid) {
+            return {
+                matched: false,
+                captures: [],
+                error: validation.error
+            };
+        }
+
+        try {
+            const regex = new RegExp(
+                trigger,
+                caseSensitive ? '' : 'i'
+            );
+
+            const result = regex.exec(messageText);
+
+            if (!result) {
+                return {
+                    matched: false,
+                    match: null,
+                    captures: []
+                };
+            }
+
+            return {
+                matched: true,
+                match: result[0],
+                captures: result.slice(1)
+            };
+
+        } catch (error) {
+            return {
+                matched: false,
+                captures: [],
+                error: 'Regex execution failed.'
+            };
+        }
+    }
+
+    return {
+        matched: false,
+        captures: [],
+        error: 'Unknown matching error.'
+    };
+}
+
+
+
+========== C:\Users\USER\example_bot\tgcloud\lib\reply-engine.js ==========
+
+import { api } from 'sdk';
+
+const TELEGRAM_LIMIT = 3900;
+
+export function renderTemplate(template, message, matchResult = {}) {
+    const user = message?.from || {};
+    const chat = message?.chat || {};
+
+    const values = {
+        text: message?.text || message?.caption || '',
+        first_name: user.first_name || '',
+        last_name: user.last_name || '',
+        username: user.username || '',
+        user_id: String(user.id || ''),
+        chat_id: String(chat.id || ''),
+        match: matchResult.match || '',
+        ...Object.fromEntries(
+            (matchResult.captures || []).map((value, index) => [
+                String(index + 1),
+                value ?? ''
+            ])
+        )
+    };
+
+    return String(template ?? '').replace(
+        /\{\{([a-zA-Z0-9_]+)\}\}/g,
+        (placeholder, key) => {
+            return Object.prototype.hasOwnProperty.call(values, key)
+                ? String(values[key])
+                : placeholder;
+        }
+    );
+}
+
+export async function sendText(chatId, text, options = {}) {
+    const content = String(text ?? '');
+
+    if (!content.trim()) return;
+
+    let chunk = '';
+    let length = 0;
+    let firstChunk = true;
+
+    for (const character of content) {
+        if (length + character.length > TELEGRAM_LIMIT) {
+            const payload = {
+                chat_id: chatId,
+                text: chunk
+            };
+
+            if (firstChunk && options.replyToMessageId) {
+                payload.reply_to_message_id =
+                    options.replyToMessageId;
+            }
+
+            await api.sendMessage(payload);
+
+            firstChunk = false;
+            chunk = '';
+            length = 0;
+        }
+
+        chunk += character;
+        length += character.length;
+    }
+
+    if (chunk) {
+        const payload = {
+            chat_id: chatId,
+            text: chunk
+        };
+
+        if (firstChunk && options.replyToMessageId) {
+            payload.reply_to_message_id =
+                options.replyToMessageId;
+        }
+
+        await api.sendMessage(payload);
+    }
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\lib\rule-engine.js ==========
+
+import { db, api, tasks } from 'sdk';
+import { eq, desc } from 'sdk/db';
+
+import {
+    rules,
+    activityLogs
+} from '../schema.js';
+
+import { matchRule } from './matcher.js';
+import {
+    renderTemplate,
+    sendText
+} from './reply-engine.js';
+
+const MAX_MESSAGE_LENGTH = 4096;
+
+async function writeLog(message, event, details) {
+    try {
+        await db.insert(activityLogs).values({
+            event,
+            chatId: message.chat?.id ?? null,
+            userId: message.from?.id ?? null,
+            details
+        }).run();
+
+    } catch (error) {
+        console.error('Activity log error:', error);
+    }
+}
+
+function isOnCooldown(rule, now) {
+    const cooldown = Math.max(
+        0,
+        Number(rule.cooldownSeconds) || 0
+    );
+
+    if (!cooldown || rule.lastTriggeredAt == null) {
+        return false;
+    }
+
+    const last = rule.lastTriggeredAt instanceof Date
+        ? Math.floor(rule.lastTriggeredAt.getTime() / 1000)
+        : Number(rule.lastTriggeredAt);
+
+    return Number.isFinite(last) &&
+        now - last < cooldown;
+}
+
+function matchesScope(rule, message) {
+    if (
+        rule.chatId != null &&
+        String(rule.chatId) !== String(message.chat.id)
+    ) {
+        return false;
+    }
+
+    if (
+        rule.userId != null &&
+        String(rule.userId) !== String(message.from?.id)
+    ) {
+        return false;
+    }
+
+    return true;
+}
+
+export async function processIncomingMessage(message) {
+    const messageText = message.text ?? message.caption ?? '';
+
+    if (
+        !message.chat?.id ||
+        typeof messageText !== 'string' ||
+        !messageText.trim() ||
+        messageText.length > MAX_MESSAGE_LENGTH
+    ) {
+        return { matched: false };
+    }
+
+    if (message.from?.is_bot) {
+        return { matched: false };
+    }
+
+    if (messageText.startsWith('/')) {
+        return {
+            matched: false,
+            ignored: 'command'
+        };
+    }
+
+    let activeRules;
+
+    try {
+        activeRules = await db
+            .select()
+            .from(rules)
+            .where(eq(rules.enabled, true))
+            .orderBy(desc(rules.priority))
+            .all();
+
+    } catch (error) {
+        console.error('Rule database query failed:', error);
+
+        return {
+            matched: false,
+            error: 'DATABASE_ERROR'
+        };
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+
+    for (const rule of activeRules) {
+        if (!matchesScope(rule, message)) continue;
+
+        if (isOnCooldown(rule, now)) continue;
+
+        const result = matchRule(rule, messageText);
+
+        if (!result.matched) continue;
+
+        const response = renderTemplate(
+            rule.responseText,
+            message,
+            result
+        );
+
+        if (
+            !response.trim() ||
+            response.length > MAX_MESSAGE_LENGTH
+        ) {
+            continue;
+        }
+
+        const delaySeconds = Math.max(
+            0,
+            Number(rule.delaySeconds) || 0
+        );
+
+        try {
+            if (delaySeconds > 0) {
+                if (delaySeconds > 86400) {
+                    console.error(
+                        `Rule #${rule.id}: delay exceeds 24 hours.`
+                    );
+
+                    continue;
+                }
+
+                await tasks.enqueue(
+                    'sendDelayedReply',
+                    {
+                        ruleId: rule.id,
+                        chatId: message.chat.id,
+                        text: response,
+                        replyToMessageId: message.message_id || null
+                    },
+                    {
+                        delay: delaySeconds
+                    }
+                );
+
+            } else {
+                await sendText(
+                    message.chat.id,
+                    response,
+                    {
+                        replyToMessageId: message.message_id
+                    }
+                );
+            }
+
+        } catch (error) {
+            console.error(
+                `Rule #${rule.id} response failed:`,
+                error
+            );
+
+            await writeLog(message, 'reply_failed', {
+                ruleId: rule.id,
+                ruleName: rule.name,
+                error: String(error?.message || error)
+            });
+
+            return {
+                matched: false,
+                error: 'SEND_FAILED'
+            };
+        }
+
+        try {
+            await db.update(rules)
+                .set({
+                    lastTriggeredAt: now,
+                    updatedAt: new Date()
+                })
+                .where(eq(rules.id, rule.id))
+                .run();
+
+        } catch (error) {
+            console.error(
+                `Rule #${rule.id} cooldown update failed:`,
+                error
+            );
+        }
+
+        await writeLog(message, delaySeconds > 0
+            ? 'delayed_reply_queued'
+            : 'rule_matched', {
+            ruleId: rule.id,
+            ruleName: rule.name,
+            matchMode: rule.matchMode,
+            priority: rule.priority,
+            cooldownSeconds: rule.cooldownSeconds || 0,
+            delaySeconds
+        });
+
+        return {
+            matched: true,
+            ruleId: rule.id,
+            delayed: delaySeconds > 0
+        };
+    }
+
+    return { matched: false };
+}
+
+
+========== C:\Users\USER\example_bot\tgcloud\tasks\sendDelayedReply.js ==========
+
+import { db, api } from 'sdk';
+import { eq } from 'sdk/db';
+
+import {
+    rules,
+    activityLogs
+} from '../schema.js';
+
+export default async function (input, ctx) {
+    const ruleId = Number(input?.ruleId);
+    const chatId = Number(input?.chatId);
+    const response = input?.text;
+
+    if (
+        !Number.isSafeInteger(ruleId) ||
+        !Number.isSafeInteger(chatId) ||
+        typeof response !== 'string' ||
+        !response.trim()
+    ) {
+        console.error('Invalid delayed reply task input.');
+        return;
+    }
+
+    const rule = await db.select()
+        .from(rules)
+        .where(eq(rules.id, ruleId))
+        .get();
+
+    // Deleted or disabled rules should not send old queued replies.
+    if (!rule || !rule.enabled) {
+        return;
+    }
+
+    const payload = {
+        chat_id: chatId,
+        text: response
+    };
+
+    if (Number.isSafeInteger(input.replyToMessageId)) {
+        payload.reply_to_message_id = input.replyToMessageId;
+    }
+
+    await api.sendMessage(payload);
+
+    await db.insert(activityLogs).values({
+        event: 'delayed_reply_sent',
+        chatId,
+        userId: null,
+        details: {
+            ruleId,
+            taskName: ctx?.task?.name || 'sendDelayedReply'
+        }
+    }).run();
+}
