@@ -1,13 +1,41 @@
-// handlers/message.js — runs on each `message` update. The file name is the
-// Telegram update type; the platform calls the default export with the matching
-// payload (here, a Message). The full update is available as `ctx.update`.
 
-import { api } from 'sdk';
+import { processCommand } from '../lib/command-engine.js';
+import { processIncomingMessage } from '../lib/rule-engine.js';
+
+// ==================================================
+// Telegram Chat Automation
+// Main Message Handler
+// Author: SHAWON
+// ==================================================
 
 export default async function (message, ctx) {
-  // Echo the text back — replace with your own logic.
-  await api.sendMessage({
-    chat_id: message.chat.id,
-    text: `You said: ${message.text ?? '(no text)'}`,
-  });
+  if (!message?.chat?.id) {
+    return;
+  }
+
+  try {
+    // Ignore messages sent by bots.
+    if (message.from?.is_bot) {
+      return;
+    }
+
+    // --------------------------------------------------
+    // Step 1: Process Commands
+    // --------------------------------------------------
+
+    const commandHandled = await processCommand(message);
+
+    if (commandHandled) {
+      return;
+    }
+
+    // --------------------------------------------------
+    // Step 2: Process Auto-reply Rules
+    // --------------------------------------------------
+
+    await processIncomingMessage(message);
+
+  } catch (error) {
+    console.error('Main message handler error:', error);
+  }
 }
