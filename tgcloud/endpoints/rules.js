@@ -1,3 +1,4 @@
+
 import { db, EndpointError } from 'sdk';
 import { eq, desc } from 'sdk/db';
 
@@ -9,8 +10,22 @@ function fail(message, code = 'INVALID_INPUT') {
     throw new EndpointError(message, { code });
 }
 
+function parseNullableId(value, fieldName) {
+    if (value === undefined || value === null || value === '') {
+        return null;
+    }
+
+    const id = Number(value);
+
+    if (!Number.isSafeInteger(id)) {
+        fail(`Invalid ${fieldName}.`);
+    }
+
+    return id;
+}
+
 function validateRule(rule) {
-    if (!rule || typeof rule !== 'object') {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
         fail('Invalid rule data.');
     }
 
@@ -28,41 +43,60 @@ function validateRule(rule) {
         'any'
     ];
 
-    if (!name || name.length > 100) fail('Invalid rule name.');
-    if (!triggerText || triggerText.length > 500) fail('Invalid trigger.');
-    if (!responseText || responseText.length > 4000) fail('Invalid response.');
-    if (!modes.includes(matchMode)) fail('Invalid matching mode.');
+    if (!name || name.length > 100) {
+        fail('Rule name must contain 1–100 characters.');
+    }
+
+    if (!triggerText || triggerText.length > 500) {
+        fail('Trigger must contain 1–500 characters.');
+    }
+
+    if (!responseText || responseText.length > 4000) {
+        fail('Response must contain 1–4000 characters.');
+    }
+
+    if (!modes.includes(matchMode)) {
+        fail('Invalid matching mode.');
+    }
 
     if (matchMode === 'regex') {
         const result = validateSafeRegex(triggerText);
-        if (!result.valid) fail(result.error);
+
+        if (!result.valid) {
+            fail(result.error);
+        }
     }
 
     const priority = Number(rule.priority ?? 0);
     const cooldownSeconds = Number(rule.cooldownSeconds ?? 0);
     const delaySeconds = Number(rule.delaySeconds ?? 0);
 
-    if (!Number.isSafeInteger(priority) || priority < -100000 || priority > 100000) {
+    if (
+        !Number.isSafeInteger(priority) ||
+        priority < -100000 ||
+        priority > 100000
+    ) {
         fail('Priority must be between -100000 and 100000.');
     }
 
-    if (!Number.isSafeInteger(cooldownSeconds) || cooldownSeconds < 0 || cooldownSeconds > 86400) {
+    if (
+        !Number.isSafeInteger(cooldownSeconds) ||
+        cooldownSeconds < 0 ||
+        cooldownSeconds > 86400
+    ) {
         fail('Cooldown must be between 0 and 86400 seconds.');
     }
 
-    if (!Number.isSafeInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 86400) {
+    if (
+        !Number.isSafeInteger(delaySeconds) ||
+        delaySeconds < 0 ||
+        delaySeconds > 86400
+    ) {
         fail('Delay must be between 0 and 86400 seconds.');
     }
 
-    for (const key of ['chatId', 'userId']) {
-        if (
-            rule[key] !== undefined &&
-            rule[key] !== null &&
-            !Number.isSafeInteger(Number(rule[key]))
-        ) {
-            fail(`Invalid ${key}.`);
-        }
-    }
+    const chatId = parseNullableId(rule.chatId, 'chatId');
+    const userId = parseNullableId(rule.userId, 'userId');
 
     return {
         name,
@@ -74,8 +108,8 @@ function validateRule(rule) {
         priority,
         cooldownSeconds,
         delaySeconds,
-        chatId: rule.chatId == null ? null : Number(rule.chatId),
-        userId: rule.userId == null ? null : Number(rule.userId)
+        chatId,
+        userId
     };
 }
 
@@ -86,6 +120,10 @@ export default async function (input, ctx) {
 
     const action = input?.action;
 
+    // ------------------------------------------
+    // LIST
+    // ------------------------------------------
+
     if (action === 'list') {
         return await db.select()
             .from(rules)
@@ -93,13 +131,25 @@ export default async function (input, ctx) {
             .all();
     }
 
+    // ------------------------------------------
+    // CREATE
+    // ------------------------------------------
+
     if (action === 'create') {
         const data = validateRule(input.rule);
 
-        await db.insert(rules).values(data).run();
+        await db.insert(rules)
+            .values(data)
+            .run();
 
-        return { success: true };
+        return {
+            success: true
+        };
     }
+
+    // ------------------------------------------
+    // UPDATE
+    // ------------------------------------------
 
     if (action === 'update') {
         const id = Number(input.id);
@@ -108,14 +158,46 @@ export default async function (input, ctx) {
             fail('Invalid rule ID.');
         }
 
-        const data = validateRule(input.rule);
-
         const existing = await db.select()
             .from(rules)
             .where(eq(rules.id, id))
             .get();
 
-        if (!existing) fail('Rule not found.', 'NOT_FOUND');
+        if (!existing) {
+            fail('Rule not found.', 'NOT_FOUND');
+        }
+
+        const incoming = input.rule;
+
+        if (
+            !incoming ||
+            typeof incoming !== 'object' ||
+            Array.isArray(incoming)
+        ) {
+            fail('Invalid rule data.');
+        }
+
+        // If an older client omits scope fields,
+        // preserve the existing scope instead of clearing it.
+        const merged = {
+            ...incoming,
+
+            chatId: Object.prototype.hasOwnProperty.call(
+                incoming,
+                'chatId'
+            )
+                ? incoming.chatId
+                : existing.chatId,
+
+            userId: Object.prototype.hasOwnProperty.call(
+                incoming,
+                'userId'
+            )
+                ? incoming.userId
+                : existing.userId
+        };
+
+        const data = validateRule(merged);
 
         await db.update(rules)
             .set({
@@ -125,8 +207,14 @@ export default async function (input, ctx) {
             .where(eq(rules.id, id))
             .run();
 
-        return { success: true };
+        return {
+            success: true
+        };
     }
+
+    // ------------------------------------------
+    // DELETE
+    // ------------------------------------------
 
     if (action === 'delete') {
         const id = Number(input.id);
@@ -135,26 +223,49 @@ export default async function (input, ctx) {
             fail('Invalid rule ID.');
         }
 
+        const existing = await db.select()
+            .from(rules)
+            .where(eq(rules.id, id))
+            .get();
+
+        if (!existing) {
+            fail('Rule not found.', 'NOT_FOUND');
+        }
+
         await db.delete(rules)
             .where(eq(rules.id, id))
             .run();
 
-        return { success: true };
+        return {
+            success: true
+        };
     }
+
+    // ------------------------------------------
+    // TOGGLE
+    // ------------------------------------------
 
     if (action === 'toggle') {
         const id = Number(input.id);
+
+        if (!Number.isSafeInteger(id) || id < 1) {
+            fail('Invalid rule ID.');
+        }
 
         const existing = await db.select()
             .from(rules)
             .where(eq(rules.id, id))
             .get();
 
-        if (!existing) fail('Rule not found.', 'NOT_FOUND');
+        if (!existing) {
+            fail('Rule not found.', 'NOT_FOUND');
+        }
+
+        const enabled = !existing.enabled;
 
         await db.update(rules)
             .set({
-                enabled: !existing.enabled,
+                enabled,
                 updatedAt: new Date()
             })
             .where(eq(rules.id, id))
@@ -162,7 +273,7 @@ export default async function (input, ctx) {
 
         return {
             success: true,
-            enabled: !existing.enabled
+            enabled
         };
     }
 

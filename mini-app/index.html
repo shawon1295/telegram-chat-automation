@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -20,11 +21,27 @@
     <main>
         <section id="dashboard" class="panel">
             <h2>Overview</h2>
+
             <div class="stats">
-                <article><span>Rules</span><strong id="ruleCount">-</strong></article>
-                <article><span>Enabled Rules</span><strong id="enabledRules">-</strong></article>
-                <article><span>Commands</span><strong id="commandCount">-</strong></article>
-                <article><span>Enabled Commands</span><strong id="enabledCommands">-</strong></article>
+                <article>
+                    <span>Rules</span>
+                    <strong id="ruleCount">-</strong>
+                </article>
+
+                <article>
+                    <span>Enabled Rules</span>
+                    <strong id="enabledRules">-</strong>
+                </article>
+
+                <article>
+                    <span>Commands</span>
+                    <strong id="commandCount">-</strong>
+                </article>
+
+                <article>
+                    <span>Enabled Commands</span>
+                    <strong id="enabledCommands">-</strong>
+                </article>
             </div>
         </section>
 
@@ -37,13 +54,21 @@
             <form id="ruleForm" class="editor hidden">
                 <input type="hidden" id="ruleId">
 
-                <label>Name</label>
-                <input id="ruleName" maxlength="100" required>
+                <label for="ruleName">Name</label>
+                <input
+                    id="ruleName"
+                    maxlength="100"
+                    required
+                >
 
-                <label>Trigger Text</label>
-                <input id="ruleTrigger" maxlength="500" required>
+                <label for="ruleTrigger">Trigger Text</label>
+                <input
+                    id="ruleTrigger"
+                    maxlength="500"
+                    required
+                >
 
-                <label>Match Mode</label>
+                <label for="ruleMode">Match Mode</label>
                 <select id="ruleMode">
                     <option value="contains">Contains</option>
                     <option value="exact">Exact</option>
@@ -53,17 +78,55 @@
                     <option value="any">Any Message</option>
                 </select>
 
-                <label>Response</label>
-                <textarea id="ruleResponse" maxlength="4000" required></textarea>
+                <label for="ruleResponse">Response</label>
+                <textarea
+                    id="ruleResponse"
+                    maxlength="4000"
+                    required
+                ></textarea>
 
-                <label>Priority</label>
-                <input id="rulePriority" type="number" value="0">
+                <label for="rulePriority">Priority</label>
+                <input
+                    id="rulePriority"
+                    type="number"
+                    min="-100000"
+                    max="100000"
+                    value="0"
+                >
 
-                <label>Cooldown (seconds)</label>
-                <input id="ruleCooldown" type="number" min="0" max="86400" value="0">
+                <label for="ruleCooldown">Cooldown (seconds)</label>
+                <input
+                    id="ruleCooldown"
+                    type="number"
+                    min="0"
+                    max="86400"
+                    value="0"
+                >
 
-                <label>Reply Delay (seconds)</label>
-                <input id="ruleDelay" type="number" min="0" max="86400" value="0">
+                <label for="ruleDelay">Reply Delay (seconds)</label>
+                <input
+                    id="ruleDelay"
+                    type="number"
+                    min="0"
+                    max="86400"
+                    value="0"
+                >
+
+                <label for="ruleChatId">Chat ID (optional)</label>
+                <input
+                    id="ruleChatId"
+                    type="text"
+                    inputmode="numeric"
+                    placeholder="Empty = all chats"
+                >
+
+                <label for="ruleUserId">User ID (optional)</label>
+                <input
+                    id="ruleUserId"
+                    type="text"
+                    inputmode="numeric"
+                    placeholder="Empty = all users"
+                >
 
                 <label class="check">
                     <input id="ruleCase" type="checkbox">
@@ -72,7 +135,13 @@
 
                 <div class="actions">
                     <button type="submit">Save Rule</button>
-                    <button type="button" class="secondary" id="cancelRule">Cancel</button>
+                    <button
+                        type="button"
+                        class="secondary"
+                        id="cancelRule"
+                    >
+                        Cancel
+                    </button>
                 </div>
             </form>
 
@@ -88,18 +157,37 @@
             <form id="commandForm" class="editor hidden">
                 <input type="hidden" id="commandId">
 
-                <label>Command Name (without /)</label>
-                <input id="commandName" maxlength="32" required>
+                <label for="commandName">
+                    Command Name (without /)
+                </label>
+                <input
+                    id="commandName"
+                    maxlength="32"
+                    required
+                >
 
-                <label>Description</label>
-                <input id="commandDescription" maxlength="500">
+                <label for="commandDescription">Description</label>
+                <input
+                    id="commandDescription"
+                    maxlength="500"
+                >
 
-                <label>Response</label>
-                <textarea id="commandResponse" maxlength="4000" required></textarea>
+                <label for="commandResponse">Response</label>
+                <textarea
+                    id="commandResponse"
+                    maxlength="4000"
+                    required
+                ></textarea>
 
                 <div class="actions">
                     <button type="submit">Save Command</button>
-                    <button type="button" class="secondary" id="cancelCommand">Cancel</button>
+                    <button
+                        type="button"
+                        class="secondary"
+                        id="cancelCommand"
+                    >
+                        Cancel
+                    </button>
                 </div>
             </form>
 
@@ -108,15 +196,25 @@
 
         <section class="panel">
             <h2>Settings</h2>
-            <form id="settingForm" class="editor">
-                <label>Key</label>
-                <input id="settingKey" maxlength="100" required>
 
-                <label>Value (JSON)</label>
-                <textarea id="settingValue" required placeholder='true, 100, "hello", {"mode":"auto"}'></textarea>
+            <form id="settingForm" class="editor">
+                <label for="settingKey">Key</label>
+                <input
+                    id="settingKey"
+                    maxlength="100"
+                    required
+                >
+
+                <label for="settingValue">Value (JSON)</label>
+                <textarea
+                    id="settingValue"
+                    required
+                    placeholder='true, 100, "hello", {"mode":"auto"}'
+                ></textarea>
 
                 <button type="submit">Save Setting</button>
             </form>
+
             <div id="settingsList" class="items"></div>
         </section>
 
