@@ -307,7 +307,13 @@ async function handleHelp(message) {
         `/stats - View bot statistics\n` +
         `/settings - View bot settings\n` +
         `/backup - Export bot data\n` +
-        `/restore - Restore bot data\n\n` +
+        `/restore - Restore bot data\n` +
+        `/commands - List custom commands\n` +
+        `/create_command - Create a custom command\n` +
+        `/edit_command - Edit a custom command\n` +
+        `/delete_command - Delete a custom command\n` +
+        `/toggle_command - Enable/Disable a custom command\n` +
+        `/set_rule_delay - Set delayed rule reply\n\n` +
         `Admin commands are restricted to the bot owner.`;
 
     await sendText(message.chat.id, text);
@@ -334,7 +340,13 @@ async function handleMenu(message) {
             `/stats - Statistics\n` +
             `/settings - Settings\n` +
             `/backup - Backup\n` +
-            `/restore - Restore`;
+            `/restore - Restore\n` +
+            `/commands - Custom commands\n` +
+            `/create_command - Create command\n` +
+            `/edit_command - Edit command\n` +
+            `/delete_command - Delete command\n` +
+            `/toggle_command - Toggle command\n` +
+            `/set_rule_delay - Set rule delay`;
     }
 
     await sendText(message.chat.id, text);
@@ -375,6 +387,7 @@ async function handleRules(message) {
             `Priority: ${rule.priority}`,
             `Case Sensitive: ${rule.caseSensitive ? 'Yes' : 'No'}`,
             `Cooldown: ${rule.cooldownSeconds || 0}s`,
+            `Delay: ${rule.delaySeconds || 0}s`,
             `Chat ID: ${rule.chatId ?? 'All'}`,
             `User ID: ${rule.userId ?? 'All'}`,
             '──────────────────'
@@ -1279,6 +1292,17 @@ function validateBackup(backup) {
             return 'Backup contains an invalid rule cooldown.';
         }
 
+        if (
+            rule.delaySeconds !== undefined &&
+            (
+                !Number.isSafeInteger(rule.delaySeconds) ||
+                rule.delaySeconds < 0 ||
+                rule.delaySeconds > 86400
+            )
+        ) {
+            return 'Backup contains an invalid rule delay.';
+        }
+
         for (const field of ['chatId', 'userId']) {
             if (
                 rule[field] !== undefined &&
@@ -1361,6 +1385,7 @@ function ruleSignature(rule) {
         rule.enabled !== false,
         rule.priority ?? 0,
         rule.cooldownSeconds ?? 0,
+        rule.delaySeconds ?? 0,
         rule.chatId ?? null,
         rule.userId ?? null
     ]);
@@ -1494,6 +1519,13 @@ async function handleRestoreDocument(message) {
                 ? Math.max(
                     0,
                     Math.min(86400, Number(rule.cooldownSeconds))
+                )
+                : 0,
+
+            delaySeconds: Number.isFinite(Number(rule.delaySeconds))
+                ? Math.max(
+                    0,
+                    Math.min(86400, Number(rule.delaySeconds))
                 )
                 : 0,
 

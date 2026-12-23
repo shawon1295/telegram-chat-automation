@@ -194,7 +194,14 @@ export default async function (input, ctx) {
                 'userId'
             )
                 ? incoming.userId
-                : existing.userId
+                : existing.userId,
+
+            enabled: Object.prototype.hasOwnProperty.call(
+                incoming,
+                'enabled'
+            )
+                ? incoming.enabled
+                : existing.enabled
         };
 
         const data = validateRule(merged);
@@ -279,3 +286,21 @@ export default async function (input, ctx) {
 
     fail('Unknown rules action.');
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
